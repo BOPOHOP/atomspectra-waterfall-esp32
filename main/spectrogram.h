@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <time.h>
+#include "wf_v7_store.h"
 #include "dose_api.h"       // #DOSE-A: spec_dose_t + прототипы живой МД
 
 // Водопад (спектрограмма): каждая строка — дельта накопительного спектра за
@@ -20,10 +21,11 @@
 
 // #REC-11-A1: запись сегментами /storage/wf/seg_NNNNN.aswf (каждый — валидный .aswf).
 // Сегмент = единица отправки (фаза A2/B), единица кольца keep-last и независимый файл
-// для склейки в браузере. Открытый сегмент финализируется по достижении MAX_ROWS
-// (~1 МБ) ИЛИ MAX_AGE (чтобы при больших интервалах не висел открытым часами).
+// для склейки в браузере. Открытый сегмент финализируется, когда следующая строка не
+// помещается в 1 МБ (WF_SEG_MAX_BYTES), ИЛИ по возрасту max(MAX_AGE, 4 шага). Возраст
+// проверяется при поступлении строки: при шаге 600 с в файле около шести строк, при 3600 с — около четырёх.
 #define WF_SEG_MAX_ROWS       64              // 64 * 16 КБ = 1 МБ payload на сегмент
-#define WF_SEG_MAX_AGE_SEC    600             // финализировать открытый сегмент не реже 10 мин
+#define WF_SEG_MAX_AGE_SEC    3600            // F14: нижняя граница предела возраста; предел = max(3600, 4*interval_sec) с
 #define WF_FSYNC_BATCH        4               // #WF-1: batch fsync only when USB analyzer offline; fflush every row; seg_finalize() always fsyncs (durability)
 // #FW-63: сброс метаданных открытого сегмента по ВРЕМЕНИ, а не по числу строк.
 // Прежнее условие (WF_FSYNC_BATCH строк И только при отключённом USB) в работе не
@@ -72,6 +74,9 @@
 #define WF_BASELINE_BYTES     (WF_CHANNELS * 4)             // = 32768, baseline секция (uint32 LE)
 
 typedef struct {
+    uint64_t write_last_us, write_mean_us, write_max_us;
+    uint64_t phase_us[5], phase_max_us[5]; /* rotate, room, open, append, sync */
+    uint32_t write_errors, fsync_errors, unclosed_at_start;
     bool     recording;
     bool     persist;        // писать строки во флэш
     bool     flash_full;     // #REC-11-A1: кольцо активно (старые сегменты затираются)
@@ -206,6 +211,7 @@ const char *spectrogram_seg_dir(void);
 // release — снять пин без удаления (выгрузка не удалась, файл оставить для повтора).
 bool spectrogram_offload_claim(uint32_t *idx_out, char *name_out, size_t name_cap,
                                char *path_out, size_t path_cap, long *size_out);
+bool spectrogram_offload_pin_held(uint32_t idx);   // F07: false — Clear снял пин, файл удалён
 void spectrogram_offload_done(uint32_t idx);
 void spectrogram_offload_release(uint32_t idx);
 
@@ -220,24 +226,13 @@ int spectrogram_seg_delete_async(uint32_t idx);
 // Все поля известны в момент создания сегмента, поэтому листинг не трогает flash вовсе
 // (раньше — opendir/stat/fopen на каждый запрос: max 1550 мс при четырёх файлах).
 // Порядок — по возрастанию idx. Возвращает число заполненных записей (≤ cap).
-// Ёмкость реестра. Считать надо по МИНИМАЛЬНОМУ сегменту, а не по максимальному: сегмент
-// закрывается по WF_SEG_MAX_ROWS строкам ИЛИ по возрасту (WF_SEG_MAX_AGE_SEC) — что раньше.
-// Поэтому частая запись даёт МАЛО крупных файлов, а редкая — МНОГО мелких:
-//   interval=5   -> закрытие по 64 строкам  -> ~1,09 МБ -> ~12 файлов
-//   interval=180 -> закрытие по возрасту    -> ~102 КБ  -> ~157 файлов (на плате видели 45
-//                                                          при трети заполнения)
-//   interval>300 -> одна строка на сегмент  -> ~53 КБ   -> предел (см. ниже)
+// Ёмкость реестра. Частая запись даёт МАЛО крупных файлов (закрытие по размеру 1 МБ), редкая —
+// МНОГО мелких (закрытие по возрасту max(WF_SEG_MAX_AGE_SEC, 4 шага), смене параметров,
+// перезапуску). При редком шаге первым может кончиться реестр, а не место: при шаге 3600 с
+// 256 файлов по четыре строки ≈ 42 суток, при 600 с (по шесть строк) ≈ 10,7 суток. Полный реестр (F13) —
+// обычное вытеснение старейшего завершённого сегмента (make_room), запись не останавливается.
 //
-// Фактический предел (все величины сверены с платой и partitions.csv, 2026-08-20):
-//   раздел storage 0xCF0000                        = 13 565 952 Б
-//   минус WF_FLASH_RESERVE (кольцо вытесняет ДО    = -1 048 576 Б
-//     полного заполнения, см. make_room)
-//   доступно под сегменты                          = 12 517 376 Б
-//   минимальный непустой файл 4104+32768+16410     =     53 282 Б
-//   он же с блочностью LittleFS (14 блоков × 4096) =     57 344 Б
-//   => 12 517 376 / 57 344                         =        218 сегментов
-//
-// 256 покрывает предел с запасом 17 % и остаётся степенью двойки. Цена: запись 32 Б
+// 256 — степень двойки. Цена: запись 32 Б
 // (26 Б полей + выравнивание до кратного 8 из-за int64_t), итого 256×32 = 8 КБ; с #FW-19
 // (поля g0/g1) — 40 Б и 256×40 = 10 КБ — столько же
 // временно берётся в куче на время формирования листинга. Держать эту цифру в соответствии
@@ -245,6 +240,7 @@ int spectrogram_seg_delete_async(uint32_t idx);
 // Не считать «по максимальному размеру сегмента»: первая редакция так получила 24 —
 // в девять раз меньше факта, реестр молча терял бы большую часть листинга.
 // Не забывать вычесть резерв и учесть блочность: без них выходит 254 (завышение на 16 %).
+// 1.2.45: + поля записи (session, first_seq, t_first, t_last, step) — 64 Б; + rid_ok, record_id[16] — 80 Б, 256×80 = 20 КБ; реестр — в PSRAM.
 #define WF_SEG_REG_MAX 256
 typedef struct {
     int64_t  started_at;
@@ -266,8 +262,14 @@ typedef struct {
     uint32_t g1;
     bool     finalized;
     bool     valid;
+    uint8_t  format;     //7 ASW7; older segments retain their original format
     uint8_t  clean;      // ASWF v6: WF6_CLEAN_* (0 null, 1 true, 2 false)
     uint8_t  fin_err;    // маска ошибок финализации (имеет смысл при clean != null)
+    uint8_t  rid_ok;     // 1.2.45: record_id прочитан из шапки ASWF 7 (иначе в списке null)
+    // 1.2.45: запись (wf_seg_info.h): сессия и seq первой строки, конец первой и последней строки (unix с), шаг (с)
+    uint32_t session, first_seq, t_first, t_last, step;
+    uint8_t  record_id[16];   // 1.2.45: случайный id сегмента из шапки (wf_seg_rid.h)
+
 } wf_seg_reg_t;
 int spectrogram_seg_registry_snapshot(wf_seg_reg_t *out, int cap);
 
