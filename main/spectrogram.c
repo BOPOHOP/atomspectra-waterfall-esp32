@@ -2,13 +2,21 @@
 #include "spectrogram.h"
 #include "hist_drop_diag.h"
 #include "flash_quiet.h"
-#include "wf_seg_delete.h"      // #FW-65: collect-then-unlink (host-pure)
+#include "flash_quiet_slices_plan.h"  // 1.2.43: sliced write loop (host-pure, test_flash_quiet_slices.c)
+#include "wf_offload_claim_plan.h"    // 1.2.43 P2-1: empty oldest segment does not block push offload
+#include "wf_seg_delete.h"     // #FW-65: collect-then-unlink (host-pure)
 #include "wf_seg_pin.h"         // #REC-12 (sweep-A): пин чтения HTTP-слоем (host-pure)
+#include "wf_room_plan.h"       // F02: годен ли замер свободного места (host-pure)
 #include "wf_seg_seq.h"         // P-042 (sweep-A): seg_seq = max(NVS, шапки flash) (host-pure)
+#include "wf_seg_rid.h"         // 1.2.45: record_id из шапки ASWF 7 для /segments (host-pure)
 #include "wf_seg_rebuild_range.h"  // М3: [g0,g1) для leftover после неудачной очистки (host-pure)
 #include "calib_export.h"
 #include "wf_ref_plan.h"        // #AUD-DUP1: опора первой строки после перезагрузки (host-pure)
 #include "wf_tail_plan.h"       // #RST-TAIL: писать ли строку на этом тике (host-pure)
+#include "wf_v7_store.h"
+#include "wf_v7_read.h"
+#include "wf_v7_meta.h"
+#include <fcntl.h>
 #include "wf_write_plan.h"      // ASWF v6 этап 1: решения писателя сегментов (host-pure)
 #include "boot_config.h"         // #AUD-DUP1: boot_config_get_session() — опора годна одну загрузку       // R7 (sweep-A): единый признак «калибровка есть» в шапке
 #include "wf_v6_plan.h"         // ASWF v6: формат строки/шапки/трейлера, NVS-blob (host-pure)
@@ -28,6 +36,7 @@
 #include <inttypes.h>
 #include <sys/stat.h>
 #include <dirent.h>
+#include "wf_seg_info.h"   // 1.2.45: сведения о записи в сегменте (список записей страницы)
 #include <errno.h>       // #FW-65: ENOENT on unlink / opendir
 #include <stdatomic.h>
 #include <math.h>        // #FW-62: isnan для temp_at_open (t1 = NaN, пока -inf не прочитан)
@@ -70,9 +79,6 @@ static spectrum_data_t *s_snap;     // start()/seg_header_build() (serial/calib 
 // #FW-62: калибровка предыдущего сегмента — чтобы в шапке отметить факт её смены.
 // Сравниваются сами коэффициенты, а не флаг «прибор что-то присылал»: -inf приходит
 // раз в 30 минут и чаще всего несёт те же значения.
-static double s_calib_prev[CALIB_COEFFS];
-static bool   s_calib_prev_valid;
-static bool   s_calib_changed;
 static spectrum_data_t *s_wf_snap;  // приватный буфер периодического wf_task (P3-4)
 static uint32_t        *s_baseline;     // PSRAM: 8192×uint32 — снимок накопительного спектра при start()
 #define WF_REF_FILE STORAGE_PATH "/wf_ref.bin"      /* #AUD-DUP1 */
@@ -112,14 +118,13 @@ static SemaphoreHandle_t s_fs_lock;  // защищает файловые опе
 
 // Состояние текущего открытого сегмента (под s_fs_lock).
 static FILE     *s_seg_fp;
+static aswf7_writer s_v7;
+static uint64_t s_write_us_total, s_write_samples;
 static uint32_t  s_seg_cur = 0xFFFFFFFFu;  // индекс открытого сегмента (0xFFFFFFFF = нет)
 static uint32_t  s_seg_next;               // следующий индекс для нового сегмента
 static uint32_t  s_seg_rows;               // строк записано в текущий открытый сегмент
-static long      s_seg_opened_at;          // epoch открытия — шапка/лог, НЕ возрастной триггер
 // #P-024 (issue #49): возраст сегмента от esp_timer, не от wall-clock — скачок
 // SNTP / POST /api/time не должен мгновенно финализировать файл («age = 56 лет»).
-static int64_t   s_seg_opened_uptime_us;
-static bool      s_seg_rel_axis;           // latched at seg_open_new: header axis is relative
 // #FW-8-FIX (2026-08-15): защёлка «make_room для текущего сегмента уже вызван».
 // Раньше триггер жил только в строковом пути и стрелял по строгому s_seg_rows==PREP_ROW —
 // при большом interval_sec сегмент закрывался по возрасту (WF_SEG_MAX_AGE_SEC) ЗАДОЛГО до
@@ -159,8 +164,7 @@ bool spectrogram_clear_is_pending(void)
     return atomic_load(&s_clear_pending);
 }
 static uint32_t  s_seg_seq;                // #DATA-1b: глоб. монотонный номер сегмента (NVS-персист, переживает clear/ребут)
-static uint32_t  s_seg_total_at_open;      // #DATA-1c: device cumulative total на момент открытия текущего сегмента
-static char      s_hdr[WF_HDR_RESERVE];    // буфер сборки шапки (только под s_fs_lock)
+static int64_t   s_seg_opened_us;          // F14: esp_timer при открытии текущего сегмента (под s_fs_lock)
 
 // #FW-60: RAM-реестр сегментов — листинг без единого обращения к flash.
 // Мотив: /api/waterfall/segments на каждый запрос делал opendir/readdir/stat + fopen и
@@ -174,12 +178,17 @@ static char      s_hdr[WF_HDR_RESERVE];    // буфер сборки шапки
 // Тип wf_seg_reg_t и WF_SEG_REG_MAX объявлены в spectrogram.h — там же публичная
 // функция снимка для HTTP-слоя.
 #define WF_REG_CAP WF_SEG_REG_MAX
-static wf_seg_reg_t s_seg_reg[WF_REG_CAP];
+// 1.2.45: реестр — в PSRAM (256 записей по 60 Б), выделяется первым делом в spectrogram_init();
+// до этого NULL, поэтому reg_* и обходы реестра ниже проверяют указатель.
+static wf_seg_reg_t *s_seg_reg;
+static wf_seg_info_t s_seg_info;   // 1.2.45: сведения о записи ОТКРЫТОГО сегмента, копятся по строкам
+
 
 // Все reg_* вызываются УЖЕ ПОД LOCK() и сами лок не берут — иначе рекурсивный захват
 // в точках, где статус правится вместе с реестром одной транзакцией.
 static int reg_find(uint32_t idx)
 {
+    if (!s_seg_reg) return -1;
     for (int i = 0; i < WF_REG_CAP; i++)
         if (s_seg_reg[i].valid && s_seg_reg[i].idx == idx) return i;
     return -1;
@@ -187,6 +196,7 @@ static int reg_find(uint32_t idx)
 
 static int reg_free_slot(void)
 {
+    if (!s_seg_reg) return -1;
     for (int i = 0; i < WF_REG_CAP; i++)
         if (!s_seg_reg[i].valid) return i;
     return -1;
@@ -211,10 +221,39 @@ static void reg_add(uint32_t idx, uint32_t seg_seq, int64_t started_at)
     s_seg_reg[i].g0         = 0;      // #FW-19: диапазон строк сессии неизвестен (g0==g1),
     s_seg_reg[i].g1         = 0;      // seg_open_new выставит его для сегмента этой сессии
     s_seg_reg[i].finalized  = false;
+    s_seg_reg[i].format     = 7;
     s_seg_reg[i].clean      = 0;
     s_seg_reg[i].fin_err    = 0;
     s_seg_reg[i].valid      = true;
+    s_seg_reg[i].session    = 0;   // 1.2.45: заполняет reg_set_info по строкам сегмента
+    s_seg_reg[i].first_seq  = 0;
+    s_seg_reg[i].t_first    = 0;
+    s_seg_reg[i].t_last     = 0;
+    s_seg_reg[i].step       = 0;
+    s_seg_reg[i].rid_ok     = 0;   // 1.2.45: record_id ставит reg_set_rid (открытие или шапка файла)
+    memset(s_seg_reg[i].record_id, 0, sizeof s_seg_reg[i].record_id);
 }
+// 1.2.45: сведения о записи (wf_seg_info.h) для списка записей страницы. Под LOCK.
+static void reg_set_info(uint32_t idx, const wf_seg_info_t *in)
+{
+    int i = reg_find(idx);
+    if (i < 0) return;
+    s_seg_reg[i].session   = in->session;
+    s_seg_reg[i].first_seq = in->first_seq;
+    s_seg_reg[i].t_first   = in->t_first;
+    s_seg_reg[i].t_last    = in->t_last;
+    s_seg_reg[i].step      = in->step;
+}
+// 1.2.45: record_id сегмента (шапка ASWF 7); ok=false — в списке null. Под LOCK.
+static void reg_set_rid(uint32_t idx, bool ok, const uint8_t id[16])
+{
+    int i = reg_find(idx);
+    if (i < 0) return;
+    s_seg_reg[i].rid_ok = ok ? 1 : 0;
+    if (ok) memcpy(s_seg_reg[i].record_id, id, 16);
+    else    memset(s_seg_reg[i].record_id, 0, 16);
+}
+
 // #FW-19 (sweep-A): начало диапазона строк сессии у только что открытого сегмента.
 static void reg_set_range(uint32_t idx, uint32_t g0)
 {
@@ -226,8 +265,10 @@ static void reg_set_range(uint32_t idx, uint32_t g0)
 // сессии теряют смысл: такие сегменты экспорт выдаёт как «старые» (по idx, целиком).
 static void reg_clear_ranges(void)
 {
+    if (!s_seg_reg) return;
     for (int i = 0; i < WF_REG_CAP; i++) { s_seg_reg[i].g0 = 0; s_seg_reg[i].g1 = 0; }
 }
+
 
 // Отсутствие записи здесь — рассинхрон (финализируем то, чего реестр не видел).
 // #FW-61: bytes — ФАКТИЧЕСКИЙ размер (stat), не формула (см. поле в spectrogram.h).
@@ -269,8 +310,10 @@ static void reg_remove(uint32_t idx)
 
 static void reg_clear_all(void)
 {
+    if (!s_seg_reg) return;
     for (int i = 0; i < WF_REG_CAP; i++) s_seg_reg[i].valid = false;
 }
+
 
 // Определение spectrogram_seg_registry_snapshot() — ниже по файлу, после макросов LOCK().
 
@@ -298,6 +341,7 @@ static TaskHandle_t      s_wf_fs_task;
 static uint32_t          s_fs_flushed; // глоб. индекс следующей строки к записи на флеш
 static uint8_t          *s_fs_buf;     // PSRAM-буфер строки для consumer (16384 Б)
 static uint8_t          *s_row_pack;   // PSRAM pack WF_ROW_STRIDE (16410) — one writer
+static uint8_t          *s_g64;        // PSRAM encoded row payload (G64 or RAW16), wf_fs_task only
 static uint16_t          s_fs_dur;     // длительность копируемой строки (только в consumer)
 static float             s_fs_temp;    // #FW-41: t1 копируемой строки (только в consumer)
 
@@ -328,38 +372,15 @@ static void wait_flash_quiet(void)
 /** fwrite in quiet-budget slices; returns false on I/O error or hard stall.
  *  Steady-state respects can_start_slice; after 4 idle rounds forces one slice
  *  (same as seg_open_new baseline) so USB-offline / silent-commit cannot hang. */
+static void   fqs_wait(void *c)      { (void)c; wait_flash_quiet(); }
+static bool   fqs_lock(void *c)      { (void)c; return flash_quiet_writer_lock(flash_quiet_writer_lock_ticks()); }
+static void   fqs_unlock(void *c)    { (void)c; flash_quiet_writer_unlock(); }
+static bool   fqs_can_start(void *c) { (void)c; return flash_quiet_can_start_slice(); }
+static size_t fqs_write(void *c, const uint8_t *s, size_t n) { return fwrite(s, 1, n, (FILE *)c); }
 static bool fwrite_quiet_slices(FILE *f, const uint8_t *src, size_t len)
 {
-    size_t off = 0;
-    int idle_rounds = 0;
-    size_t max_rounds = (len / FLASH_QUIET_SLICE_BYTES) + 8;
-    size_t rounds = 0;
-    while (off < len) {
-        if (++rounds > max_rounds) return false;
-        wait_flash_quiet();
-        if (!flash_quiet_writer_lock(flash_quiet_writer_lock_ticks())) return false;
-        size_t before = off;
-        bool force = (idle_rounds >= 4);
-        /* Multiple slices in one quiet window while guard remains (or one forced). */
-        while (off < len && (force || flash_quiet_can_start_slice())) {
-            size_t n = len - off;
-            if (n > FLASH_QUIET_SLICE_BYTES) n = FLASH_QUIET_SLICE_BYTES;
-            size_t wr = fwrite(src + off, 1, n, f);
-            if (wr != n) {
-                flash_quiet_writer_unlock();
-                return false;
-            }
-            off += wr;
-            force = false; /* at most one forced slice per outer round */
-            if (!flash_quiet_can_start_slice()) break;
-        }
-        flash_quiet_writer_unlock();
-        if (off == before)
-            idle_rounds++;
-        else
-            idle_rounds = 0;
-    }
-    return true;
+    static const flash_quiet_slices_ops_t ops = { fqs_wait, fqs_lock, fqs_unlock, fqs_can_start, fqs_write };
+    return flash_quiet_slices_write(&ops, f, src, len, FLASH_QUIET_SLICE_BYTES);
 }
 
 /** After closing a ~1 MiB segment, wait out 2 quiet windows before fopen. */
@@ -382,12 +403,15 @@ static void wait_after_seg_close(void)
 // #FW-60: единственная reg_*-функция, берущая лок сама — её зовёт HTTP-слой снаружи.
 // Копия по возрастанию idx: порядок нужен, чтобы листинг не прыгал между запросами.
 // Сортировка вставкой: массив до WF_SEG_REG_MAX (256) записей, худший случай ~32 тыс.
-// перестановок по 32 Б — доли миллисекунды на 240 МГц, лок держится только на время копии.
+// перестановок по 64 Б (1.2.45: реестр в PSRAM; время под локом не измерено, F10 разбора 1.2.45),
+// лок держится только на время копии.
 // #FW-19 (sweep-A): тело вынесено без захвата лока — экспорт снимает реестр вместе со
 // статусом и длительностями кольца под ОДНИМ LOCK (spectrogram_export_snapshot).
 static int reg_snapshot_locked(wf_seg_reg_t *out, int cap)
 {
     int n = 0;
+    if (!s_seg_reg) return 0;
+
     for (int i = 0; i < WF_REG_CAP && n < cap; i++) {
         if (!s_seg_reg[i].valid) continue;
         int j = n++;
@@ -411,6 +435,8 @@ int spectrogram_seg_registry_snapshot(wf_seg_reg_t *out, int cap)
 static bool pin_read_held(uint32_t idx)    { bool r; PIN_LOCKED(r = wf_pin_pull_held(&s_pull_pin, idx)); return r; }
 static bool pin_unlink_begin(uint32_t idx) { bool r; PIN_LOCKED(r = wf_pin_unlink_begin(&s_pull_pin, idx)); return r; }
 static void pin_unlink_end(uint32_t idx)   { PIN_LOCKED(wf_pin_unlink_end(&s_pull_pin, idx)); }
+static bool pin_is_unlinking(uint32_t idx) { bool r; PIN_LOCKED(r = wf_pin_is_unlinking(&s_pull_pin, idx)); return r; }
+static bool pin_any_unlinking(void)        { bool r; PIN_LOCKED(r = wf_pin_any_unlinking(&s_pull_pin)); return r; }
 bool spectrogram_seg_pin_read(uint32_t idx)
 {
     bool r;
@@ -596,13 +622,6 @@ static void settings_save(uint32_t interval_sec, bool persist)
     nvs_close(h);
 }
 
-static uint32_t flash_free_bytes(void)
-{
-    size_t total = 0, used = 0;
-    if (esp_littlefs_info("storage", &total, &used) != ESP_OK) return 0;
-    return (uint32_t)(total - used);
-}
-
 // ----------------------------------------------------------------------------
 //  Сегменты .aswf
 // ----------------------------------------------------------------------------
@@ -617,333 +636,185 @@ static bool seg_name_index(const char *name, uint32_t *idx)
     return wf_seg_name_index(name, idx);
 }
 
-// Собрать JSON-шапку сегмента v5 в s_hdr (добита пробелами до WF_HDR_RESERVE).
-// saved_rows/saved_at — первыми, фикс. ширины (#FW-14: всегда 0). started_at —
-// время открытия ЭТОГО сегмента. row_fields — полное самоописание строки v5
-// (#FW-41: +temperature float32 перед crc32).
-static bool seg_header_build(long started_at)
+/* SDK stdio hooks: every storage mutation uses the existing quiet scheduler.
+ * Called without a flash writer lock; SDK may call these several times. */
+size_t wf7_port_write(const void *ptr, size_t size, size_t n, FILE *f)
 {
-    aswf6_hdr_t h = {0};
-    h.is_segment = true;
-    h.seg_seq = s_seg_seq;
-    h.total_at_open = s_seg_total_at_open;
-    h.interval_sec = s_status.interval_sec;
-    h.started_at = started_at;
-    // #FW-62: температура детектора на момент открытия сегмента и признак того, что
-    // калибровка отличается от предыдущего сегмента. Температура в СТРОКАХ уже есть
-    // (#FW-41), но опорное значение в шапке избавляет от вычитывания строк ради одного
-    // числа; признак смены калибровки отвечает на вопрос «однороден ли сегмент», ради
-    // которого и затевался разбор сдвига.
-    // Источник тот же, что у поля temperature в строках (#FW-41): device_info_t.t1 из -inf.
-    // valid=false (ещё не пришёл -inf) — поле просто не пишем, вместо ложного «0 °C».
-    const device_info_t *di_ = spectrum_get_device_info();
-    if (di_ && di_->valid && !isnan(di_->t1)) { h.has_temp = true; h.temp_at_open = (double)di_->t1; }
-    h.calib_changed = s_calib_changed;
-    if (s_snap && s_snap->serial_number[0]) h.serial = s_snap->serial_number;
-    if (calib_export_present(s_snap)) { h.calibration = s_snap->calibration; h.calib_n = s_snap->calib_order + 1; }
-    /* link to the previous committed segment: its number is the one before the current */
-    wf6_hdr_from_state(&h, &s_blob, s_seg_seq - 1u, &s_v6, s_open_row_seq);
-    h.baseline_crc32 = v6_baseline_crc();
-    return aswf6_hdr_build(s_hdr, &h, &s_seg_hdr_crc);
+    if (!size || !n) return 0;
+    if (n > SIZE_MAX / size) return 0;
+    return fwrite_quiet_slices(f, ptr, size * n) ? n : 0;
 }
-// Записать префикс "ASWF"+u32(reserve) и s_hdr с начала файла.
-static bool seg_write_full_header(FILE *f)
+int wf7_port_flush(FILE *f)
 {
-    uint8_t pre[8];
-    uint32_t reserve = WF_HDR_RESERVE;
-    pre[0] = 'A'; pre[1] = 'S'; pre[2] = 'W'; pre[3] = 'F';
-    pre[4] = (uint8_t)(reserve);       pre[5] = (uint8_t)(reserve >> 8);
-    pre[6] = (uint8_t)(reserve >> 16); pre[7] = (uint8_t)(reserve >> 24);
-    if (fseek(f, 0, SEEK_SET) != 0) return false;
-    if (fwrite(pre, 1, 8, f) != 8) return false;
-    if (fwrite(s_hdr, 1, WF_HDR_RESERVE, f) != (size_t)WF_HDR_RESERVE) return false;
-    return true;
+    wait_flash_quiet();
+    if (!flash_quiet_writer_lock(flash_quiet_writer_lock_ticks())) return EOF;
+    int rc = fflush(f);
+    flash_quiet_writer_unlock();
+    return rc;
 }
-
-// #FW-14: функции патча шапки (seg_read_rows/seg_patch_rows/seg_patch_counts)
-// удалены — saved_rows/saved_at всегда 0 («выводить из размера файла»), патч
-// offset 14/34 был LittleFS COW-заморозкой всего хвоста файла (#FW-8).
-
-// #REC-12 (sweep-A): удалить свой огрызок (пустой/недосозданный сегмент), если его не
-// читает HTTP-слой. Читают — оставляем: boot-реконсиляция снесёт его как пустой.
-static void seg_unlink_unpinned(uint32_t idx, const char *p)
+int wf7_port_close(FILE *f)
 {
-    if (!pin_unlink_begin(idx)) {
-        ESP_LOGW(TAG, "unlink %s deferred: segment is being read", p);
-        return;
+    wait_flash_quiet();
+    /* Ownership must never be lost while FILE is still open. */
+    if (!flash_quiet_writer_lock(portMAX_DELAY)) return EOF;
+    int rc = fclose(f);
+    flash_quiet_writer_unlock();
+    return rc;
+}
+static int v7_sync(FILE *f, void *context)
+{
+    (void)context;
+    wait_flash_quiet();
+    if (!flash_quiet_writer_lock(flash_quiet_writer_lock_ticks())) {
+        LOCK(); s_status.fsync_errors++; UNLOCK();
+        return -1;
     }
-    unlink(p);
-    pin_unlink_end(idx);
+    int rc = fsync(fileno(f));
+    flash_quiet_writer_unlock();
+    if (rc) { LOCK(); s_status.fsync_errors++; UNLOCK(); }
+    return rc;
 }
 
-static uint32_t s_seg_interval;                 // interval_sec of the open segment
-static bool     s_seg_has_cal;                  // calibration of the open segment
-static double   s_seg_cal[CALIB_COEFFS];
-static uint32_t s_seg_row_err;                  // WF_FIN_ROW_* bits collected while writing rows
-static uint32_t s_last_fin_err;                 // result of the last finalization
-static int64_t  s_seg_last_fsync_us;            // monotonic (esp_timer) time of the last fsync
+static uint32_t s_seg_interval;
+static bool s_seg_has_cal;
+static double s_seg_cal[CALIB_COEFFS];
+static uint32_t s_seg_row_err;
+static uint32_t s_last_fin_err;
+static char s_seg_serial[sizeof s_snap->serial_number];
+static int s_seg_cal_n;
+static char s_v7_json[768];
+static int seg_cal_n(const spectrum_data_t *sp)
+{
+    return calib_export_present(sp) && calib_order_in_range(sp->calib_order, CALIB_COEFFS)
+        ? sp->calib_order + 1 : 0;
+}
 
-// Закрыть текущий открытый сегмент. rows>0 → валидный .aswf, seg_count++.
-// rows==0 → удалить пустой огрызок. (под s_fs_lock)
 static bool seg_finalize(void)
 {
     if (!s_seg_fp) return true;
-    wait_flash_quiet();
     hist_drop_diag_wf_flash_begin("finalize");
-    if (!flash_quiet_writer_lock(pdMS_TO_TICKS(500))) {
-        hist_drop_diag_wf_flash_end();
-        return false;
-    }
-    bool ok = true;
-    if (s_seg_rows > 0) {
-        // #FW-8/#FW-14: шапку НЕ патчить НИКОГДА. LittleFS хранит файл
-        // обратно-связанным CTZ-списком: запись в offset 14/34 = copy-on-write
-        // всего хвоста (1 МБ ≈ 25-45 c заморозки flash-кэша, трасса
-        // fw8_rollover_trace.py 2026-07-02; даже 10-строчный огрызок ≈ 4-7 c).
-        // Конвенция: saved_rows=0 в шапке = «строк — из размера файла».
-        // Все потребители и так выводят rows из payload/stride: вьюер
-        // (waterfall_viewer.html:162), /api/waterfall/segments, boot-reconcile.
-        // Финализация = fflush+fsync+fclose. fsync here is once per ≤64 rows /
-        // age rollover (not the class-B per-row metronome). Unconditional so a
-        // live-USB power loss does not leave size=0 → reconcile unlink.
-        // ASWF v6: трейлер в конце файла (шапка не патчится)
-        bool trailer_ok = v6_trailer_write(s_seg_fp);
-        int rc_flush = fflush(s_seg_fp);
-        int rc_sync  = fsync(fileno(s_seg_fp));
-        int rc_close = fclose(s_seg_fp);
+    int rc = aswf7_close(&s_v7);
+    s_seg_fp = s_v7.f;
+    if (s_seg_fp) { /* refusal before writing, e.g. generation exhaustion */
+        aswf7_abort(&s_v7);
         s_seg_fp = NULL;
-        flash_quiet_writer_unlock();
-        // #FW-61: фактический размер файла — stat уже после fclose, данные на flash.
-        char fp_[80]; seg_path(fp_, sizeof(fp_), s_seg_cur);
-        struct stat fsb;
-        bool stat_ok = (stat(fp_, &fsb) == 0);
-        uint32_t fbytes = stat_ok ? (uint32_t)fsb.st_size : 0;
-        uint32_t expected = s_seg_rows * (uint32_t)WF_ROW_STRIDE
-                          + (uint32_t)WF_SEG_HEADER
-                          + (uint32_t)WF_BASELINE_BYTES
-                          + (uint32_t)ASWF6_TRAILER;
-        uint32_t err = wf_fin_err_bits(s_seg_row_err, rc_flush, rc_sync, rc_close,
-                                       stat_ok, fbytes, expected);
-        if (!trailer_ok) err |= WF_FIN_FFLUSH;
-        s_last_fin_err = err;
-        uint32_t rows_actual = s_seg_rows;
-        if (stat_ok) {
-            uint32_t r = wf_rows_from_size(fbytes,
-                                           (uint32_t)WF_SEG_HEADER + (uint32_t)WF_BASELINE_BYTES,
-                                           (uint32_t)WF_ROW_STRIDE);
-            if (r < s_seg_rows) rows_actual = r;
-        }
-        if (!wf_fin_ok(err)) {
-            ESP_LOGE(TAG, "seg_%05" PRIu32 " finalize err=0x%" PRIx32
-                     " actual=%" PRIu32 " expected=%" PRIu32,
-                     s_seg_cur, err, fbytes, expected);
-        } else {
-            ESP_LOGI(TAG, "seg_%05" PRIu32 ".aswf finalized (%" PRIu32 " rows)",
-                     s_seg_cur, rows_actual);
-        }
-        LOCK();
-        s_status.seg_count++;
-        reg_mark_finalized(s_seg_cur, rows_actual, fbytes);
-        int ri = reg_find(s_seg_cur);
-        if (ri >= 0) { s_seg_reg[ri].clean = wf_fin_ok(err) ? WF6_CLEAN_TRUE : WF6_CLEAN_FALSE; s_seg_reg[ri].fin_err = (uint8_t)err; }
-        UNLOCK();
-        v6_seg_finalized(err);
-        ok = wf_fin_ok(err);
-    } else {
-        fclose(s_seg_fp);
-        s_seg_fp = NULL;
-        flash_quiet_writer_unlock();
-        char p[64]; seg_path(p, sizeof(p), s_seg_cur);
-        ESP_LOGW(TAG, "seg_%05" PRIu32 ".aswf DROP: finalize with 0 rows", s_seg_cur);
-        seg_unlink_unpinned(s_seg_cur, p);
-        LOCK(); reg_remove(s_seg_cur); UNLOCK();   // #FW-60: файла нет — записи тоже
-        s_last_fin_err = 0;
     }
-    s_seg_cur  = 0xFFFFFFFFu;
+    char path[80]; seg_path(path, sizeof path, s_seg_cur);
+    struct stat sb;
+    uint32_t bytes = stat(path, &sb) == 0 ? (uint32_t)sb.st_size : 0;
+    uint32_t err = s_seg_row_err;
+    if (rc != ASWF7_OK || !s_v7.closed_size || bytes != s_v7.closed_size)
+        err |= WF_FIN_NOT_FINALIZED;
+    s_last_fin_err = err;
+    LOCK();
+    s_status.seg_count++;
+    if (err) s_status.write_errors++;
+    reg_set_info(s_seg_cur, &s_seg_info);   // F-A: завершённый сегмент — шаг по строкам, как при загрузке (не зависит от перезагрузки)
+    reg_mark_finalized(s_seg_cur, s_seg_rows, bytes);
+    int ri = reg_find(s_seg_cur);
+    if (ri >= 0) {
+        s_seg_reg[ri].format = 7;
+        s_seg_reg[ri].clean = err ? WF6_CLEAN_FALSE : WF6_CLEAN_TRUE;
+        s_seg_reg[ri].fin_err = (uint8_t)err;
+    }
+    UNLOCK();
+    v6_seg_finalized(err);
+    s_seg_cur = UINT32_MAX;
     s_seg_rows = 0;
     s_seg_prep_done = false;
     s_seg_row_err = 0;
     hist_drop_diag_wf_flash_end();
-    return ok;
+    return err == 0;
 }
 
-typedef struct { FILE *f; const char *path; long hdr_started_at; } seg_open_ctx_t;
-
-static bool seg_op_header(void *ctx)
-{
-    seg_open_ctx_t *c = (seg_open_ctx_t *)ctx;
-    // #DATA-1b/1c: снимок метаданных сегмента ДО сборки шапки (оба идут в JSON).
-    // seg_seq — глоб. монотонный, переживает clear/ребут (NVS); total_at_open —
-    // накопительный total прибора сейчас (reconciliation на PC).
-    s_seg_total_at_open = spectrum_get_current()->total_counts;
-    // #FW-14: saved_rows=0 / saved_at=0 = «выводить из размера файла» — шапка
-    // никогда не патчится (патч offset 14/34 = LittleFS COW всего хвоста с
-    // заморозкой flash-кэша, #FW-8). Время строк несут поля dur (v2) +
-    // started_at; saved_at потребители шапки не используют.
-    // #FW-62: освежить метаданные ПЕРЕД сборкой шапки. Раньше s_snap снимался только
-    // при старте записи и при восстановлении после ребута, поэтому ВСЕ сегменты длинной
-    // сессии несли калибровку, снятую в первую секунду. Прибор за это время прогревается,
-    // термокомпенсация двигает усиление и присылает новую калибровку очередным -inf —
-    // прошивка её принимает, а в шапки она не попадала: файл описывал сам себя неверно,
-    // и это ровно тот «сегмент со сдвинутой калибровкой», что видел оператор.
-    // spectrum_get_meta, а не get_snapshot: копирует ~200 Б хвоста структуры вместо
-    // 32 КБ bins под тем же локом, который берёт приём гистограммы (#PERF-4). bins в
-    // s_snap при этом сохраняются — они нужны для baseline и заполняются в start/restore.
-    spectrum_get_meta(s_snap);
-    // #FW-62: сравниваем с калибровкой предыдущего сегмента. Первый сегмент сессии
-    // сменой не считается — сравнивать не с чем.
-    s_calib_changed = false;
-    // R7 (sweep-A): тот же признак, что у поля calibration в шапке — нулевая калибровка
-    // не пишется в шапку, значит и «предыдущей калибровкой» для calib_changed не считается.
-    if (calib_export_present(s_snap)) {
-        if (s_calib_prev_valid &&
-            memcmp(s_calib_prev, s_snap->calibration, sizeof(s_calib_prev)) != 0) {
-            s_calib_changed = true;
-            ESP_LOGW(TAG, "seg_%05" PRIu32 ": calibration changed since previous segment",
-                     s_seg_next);
-        }
-        memcpy(s_calib_prev, s_snap->calibration, sizeof(s_calib_prev));
-        s_calib_prev_valid = true;
-    }
-    wait_flash_quiet();
-    if (!seg_header_build(c->hdr_started_at)) { ESP_LOGE(TAG, "header does not fit %s", c->path); return false; }
-    if (!flash_quiet_writer_lock(pdMS_TO_TICKS(500))) {
-        ESP_LOGE(TAG, "header lock failed %s", c->path);
-        return false;
-    }
-    bool ok = seg_write_full_header(c->f);
-    flash_quiet_writer_unlock();
-    if (!ok) {
-        ESP_LOGE(TAG, "header write failed %s", c->path);
-        return false;
-    }
-    // Запоминаем параметры открытого сегмента.
-    LOCK(); s_seg_interval = s_status.interval_sec; UNLOCK();
-    s_seg_has_cal = calib_export_present(s_snap);
-    memcpy(s_seg_cal, s_snap->calibration, sizeof(s_seg_cal));
-    return true;
-}
-static bool seg_op_baseline(void *ctx)
-{
-    seg_open_ctx_t *c = (seg_open_ctx_t *)ctx;
-    // v3: baseline секция (WF_CHANNELS×uint32 LE) между header и payload
-    // #FW-8 F2: пишем слайсами в quiet-окнах — 32 КБ одним куском = class B drops.
-    const uint8_t *src = s_baseline ? (const uint8_t *)s_baseline : NULL;
-    static const uint8_t zeroes[FLASH_QUIET_SLICE_BYTES] = {0};
-    size_t left = (size_t)WF_BASELINE_BYTES;
-    size_t off = 0;
-    while (left > 0) {
-        wait_flash_quiet();
-        if (!flash_quiet_writer_lock(flash_quiet_writer_lock_ticks())) {
-            ESP_LOGE(TAG, "baseline lock failed %s", c->path);
-            return false;
-        }
-        size_t n = left > FLASH_QUIET_SLICE_BYTES ? FLASH_QUIET_SLICE_BYTES : left;
-        const uint8_t *chunk = src ? (src + off) : zeroes;
-        if (!src && n > sizeof(zeroes)) n = sizeof(zeroes);
-        if (fwrite(chunk, 1, n, c->f) != n) {
-            flash_quiet_writer_unlock();
-            ESP_LOGE(TAG, "baseline write failed %s", c->path);
-            return false;
-        }
-        flash_quiet_writer_unlock();
-        off += n;
-        left -= n;
-    }
-    return true;
-}
-
-static bool seg_op_flush(void *ctx)
-{
-    seg_open_ctx_t *c = (seg_open_ctx_t *)ctx;
-    wait_flash_quiet();
-    if (!flash_quiet_writer_lock(flash_quiet_writer_lock_ticks())) {
-        return false;
-    }
-    bool ok = fflush(c->f) == 0;
-    flash_quiet_writer_unlock();
-    /* Skip fsync on open — open is frequent with live USB; finalize always
-     * fsyncs. Row batch fsync remains offline-only. */
-    return ok;
-}
-
-static void seg_op_commit(void *ctx, uint32_t seq)
-{
-    (void)ctx;
-    // ASWF v6: u32 "seg_seq" (для отката на v5) и blob "wf_seg" одним nvs_commit
-    // (v6_seg_opened itself waits for a quiet flash window.)
-    v6_seg_opened(seq);
-}
-static void seg_op_abort(void *ctx)
-{
-    seg_open_ctx_t *c = (seg_open_ctx_t *)ctx;
-    ESP_LOGE(TAG, "seg open failed: %s", c->path);
-    fclose(c->f);
-    seg_unlink_unpinned(s_seg_next, c->path);
-}
-
-// Открыть новый сегмент (rows=0). mkdir + 1 повтор при отсутствии каталога.
-// (под s_fs_lock)
 static bool seg_open_new(void)
 {
-    int64_t t0 = esp_timer_get_time();
-    /* #FW-8 F2: не стартовать fopen/NVS/header mid-burst — только в quiet. */
+    LOCK();
+    bool room_in_registry = reg_free_slot() >= 0;
+    if (!room_in_registry) s_status.write_errors++;
+    UNLOCK();
+    if (!room_in_registry) return false; /* Backoff; never create an unlisted file. */
     wait_flash_quiet();
     hist_drop_diag_wf_flash_begin("open");
-    char p[64];
-    seg_path(p, sizeof(p), s_seg_next);
-    // #FW-14: "wb" — шапка после открытия не читается и не патчится
-    // (конвенция saved_rows=0, см. seg_finalize).
-    FILE *f = fopen(p, "wb");
+    if (s_seg_seq == UINT32_MAX) { hist_drop_diag_wf_flash_end(); return false; }
+    /* V7 uses the monotonic segment sequence in the filename: boot can recover
+     * it without adding unsupported metadata to the native SDK JSON. */
+    if (s_seg_next <= s_seg_seq) s_seg_next = s_seg_seq + 1u;
+    char path[80];
+    int fd = -1;
+    if (!flash_quiet_writer_lock(flash_quiet_writer_lock_ticks())) {
+        hist_drop_diag_wf_flash_end(); return false;
+    }
+    mkdir(WF_SEG_DIR, 0777);
+    flash_quiet_writer_unlock();
+    for (;;) {
+        seg_path(path, sizeof path, s_seg_next);
+        if (!flash_quiet_writer_lock(flash_quiet_writer_lock_ticks())) break;
+        fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+        flash_quiet_writer_unlock();
+        if (fd >= 0 || errno != EEXIST || s_seg_next == UINT32_MAX) break;
+        s_seg_next++;
+    }
+    if (fd < 0) { hist_drop_diag_wf_flash_end(); return false; }
+    uint32_t idx = s_seg_next;
+    if (s_seg_next != UINT32_MAX) s_seg_next++;
+    FILE *f = fdopen(fd, "w+b");
     if (!f) {
-        mkdir(WF_SEG_DIR, 0777);
-        f = fopen(p, "wb");
-        if (!f) {
-            ESP_LOGE(TAG, "cannot open %s", p);
-            hist_drop_diag_wf_flash_end();
-            return false;
+        if (flash_quiet_writer_lock(portMAX_DELAY)) {
+            close(fd);
+            flash_quiet_writer_unlock();
         }
+        hist_drop_diag_wf_flash_end(); return false;
     }
-    long now = (long)time(NULL);
-    // #P-024: ASWF_FORMAT.md — started_at=0, пока часы < WF_SANE_EPOCH (ось относительная).
-    // Ненулевой near-epoch хуже нуля: потребитель читает любое >0 как абсолютный UTC.
-    long hdr_started_at = (now < (long)WF_SANE_EPOCH) ? 0L : now;
-    s_seg_rel_axis = (hdr_started_at == 0);
-
-    seg_open_ctx_t c = { .f = f, .path = p, .hdr_started_at = hdr_started_at };
-    wf_open_ops_t ops = {
-        .write_header   = seg_op_header,
-        .write_baseline = seg_op_baseline,
-        .flush          = seg_op_flush,
-        .commit         = seg_op_commit,
-        .abort_open     = seg_op_abort,
-    };
-
-    if (!wf_seg_open_run(&ops, &c, &s_seg_seq)) {
-        // wf_seg_open_run вызвал abort_open (fclose + unlink) и вернул s_seg_seq.
+    uint8_t id[16]; esp_fill_random(id, sizeof id);
+    memset(&s_v7, 0, sizeof s_v7);
+    spectrum_get_meta(s_snap); /* serial/calibration belong to the immutable header */
+    size_t jl = wf_v7_seg_json(s_v7_json, sizeof s_v7_json, id, s_snap->calibration,
+                               seg_cal_n(s_snap), s_snap->serial_number);
+    int rc = jl ? aswf7_create(&s_v7, f, (const uint8_t *)s_v7_json, (uint32_t)jl, WF_CHANNELS,
+                               ASWF7_MASK_APPEND, v7_sync, NULL) : ASWF7_E_ARG;
+    if (rc != ASWF7_OK) {
+        wf7_port_close(f); /* SDK transfers ownership only on success. */
+        struct stat failed;
+        uint32_t bytes = stat(path, &failed) == 0 ? (uint32_t)failed.st_size : 0;
+        LOCK();
+        s_status.write_errors++;
+        reg_add(idx, idx, 0);
+        reg_mark_finalized(idx, 0, bytes);
+        int ri = reg_find(idx);
+        if (ri >= 0) {
+            s_seg_reg[ri].format = 7;
+            s_seg_reg[ri].clean = WF6_CLEAN_FALSE;
+            s_seg_reg[ri].fin_err = WF_FIN_NOT_FINALIZED;
+        }
+        s_status.seg_count++;
+        UNLOCK();
         hist_drop_diag_wf_flash_end();
-        return false;
+        return false; /* Preserve the failed file; never truncate/reopen it. */
     }
-
-    s_seg_fp        = f;
-    s_seg_cur       = s_seg_next;
-    s_seg_rows      = 0;
-    s_seg_opened_at = now;
-    s_seg_opened_uptime_us = esp_timer_get_time();
-    s_seg_last_fsync_us = esp_timer_get_time();
+    LOCK(); s_seg_interval = s_status.interval_sec; UNLOCK();
+    s_seg_has_cal = calib_export_present(s_snap);
+    memcpy(s_seg_cal, s_snap->calibration, sizeof s_seg_cal);
+    memcpy(s_seg_serial, s_snap->serial_number, sizeof s_seg_serial);
+    s_seg_cal_n = seg_cal_n(s_snap);
+    long now = (long)time(NULL);
+    long started = now >= (long)WF_SANE_EPOCH ? now : 0;
+    s_seg_fp = s_v7.f;
+    s_seg_cur = idx;
+    s_seg_seq = idx;
+    s_seg_rows = 0;
     s_seg_prep_done = false;
     s_seg_row_err = 0;
-    s_seg_next++;
-    // #FW-60: запись заводится СРАЗУ при открытии — те же seg_seq/started_at, что ушли
-    // в шапку файла (см. сборку шапки выше), поэтому листингу нечего дочитывать с flash.
-    // #FW-19 (sweep-A): seg_open_new зовётся из seg_write_row для строки g = s_fs_flushed
-    // (consumer инкрементирует его после записи) — с неё и начинается диапазон сегмента.
+    v6_seg_opened(s_seg_seq);
+    wf_seg_info_reset(&s_seg_info);   // 1.2.45: сведения о записи открытого сегмента копятся по строкам
+
     LOCK();
-    reg_add(s_seg_cur, s_seg_seq, (int64_t)hdr_started_at);
-    reg_set_range(s_seg_cur, s_fs_flushed);
+    reg_add(idx, s_seg_seq, started);
+    reg_set_rid(idx, true, id);   // 1.2.45: тот же id, что записан в шапку
+    int ri = reg_find(idx);
+    if (ri >= 0) s_seg_reg[ri].bytes = (uint32_t)s_v7.end;
+    reg_set_range(idx, s_fs_flushed);
     UNLOCK();
-    ESP_LOGI(TAG, "seg_%05" PRIu32 ".aswf opened in %lld us", s_seg_cur,
-             (long long)(esp_timer_get_time() - t0));
     hist_drop_diag_wf_flash_end();
     return true;
 }
@@ -961,6 +832,7 @@ static uint32_t seg_oldest_completed(bool skip_zombie)
         if (s_seg_fp && idx == s_seg_cur) continue;  // открытый — пропустить
         if (idx == s_seg_pinned) continue;           // #REC-11-A2: выгружается прямо сейчас — не удалять
         if (pin_read_held(idx)) continue;            // #REC-12 (sweep-A): читается HTTP-слоем — не удалять
+        if (pin_is_unlinking(idx)) continue;         // F07: его прямо сейчас удаляет другая задача — не выгружать и не удалять повторно
         if (skip_zombie && idx == s_seg_zombie) continue;
         if (idx < best) best = idx;
     }
@@ -988,60 +860,109 @@ static bool quiet_unlink_path(const char *p)
     return ok;
 }
 
-// Кольцо keep-last: пока на Flash меньше need байт — удалять старейший
-// ЗАВЕРШЁННЫЙ сегмент. Текущий открытый не трогаем. (под s_fs_lock)
-static void make_room(uint32_t need)
+static bool flash_free_bytes(uint32_t *out)
 {
-    while (flash_free_bytes() < need) {
-        uint32_t oldest = seg_oldest_completed(false); /* ring may delete zombie */
-        if (oldest == 0xFFFFFFFFu) break;        // только открытый/пусто — выйти
-        char p[64];
-        seg_path(p, sizeof(p), oldest);
-        // #REC-12 (sweep-A): отметка «удаляется» ДО отпускания FSLOCK — читатель не
-        // запинит этот файл в окне unlink; запинен уже (между выбором и отметкой) — выходим,
-        // как при неудачном unlink: следующий вызов выберет другой (пиненные пропускаются).
-        if (!pin_unlink_begin(oldest)) break;
-        /* Release FS lock across quiet wait + unlink (can take seconds). */
-        FSUNLOCK();
-        bool removed = quiet_unlink_path(p);
-        FSLOCK();
-        pin_unlink_end(oldest);
-        if (!removed) break;                     // same oldest would spin forever
-        if (oldest == s_seg_zombie) {
-            s_seg_zombie = 0xFFFFFFFFu;
-            s_seg_evicted_delivered++;           // ASWF v6: вытеснен уже доставленный push-выгрузкой
-        }
-        LOCK();
-        // #FW-57: seg_lost НЕ трогаем здесь — это безопасное вытеснение (данные уже
-        // скачаны/устарели), не потеря. Раньше оба события шли в одно поле seg_dropped.
-        s_status.seg_evicted++;
-        uint32_t evicted_now = s_status.seg_evicted;
-        if (s_status.seg_count) s_status.seg_count--;
-        reg_remove(oldest);                      // #FW-60: вытеснен кольцом — из реестра тоже
-        s_status.flash_full = true;              // индикатор: кольцо хоть раз сработало
-        UNLOCK();
-        // #FW-56: персист СРАЗУ, а не при открытии следующего сегмента. Первая
-        // версия откладывала запись — и провалила проверку: вытеснение идёт по
-        // prep-триггеру в СЕРЕДИНЕ сегмента, до открытия следующего проходит до
-        // 32 строк, и ребут в этом окне уносил счётчик (наблюдалось 1 -> 0).
-        // Цена приемлема: рядом только что отработал unlink ~1 МБ (секунды),
-        // NVS-транзакция на его фоне незаметна и происходит не чаще вытеснений.
-        {
-            nvs_handle_t nh;
-            if (nvs_open(WF_SETTINGS_NS, NVS_READWRITE, &nh) == ESP_OK) {
-                nvs_set_u32(nh, "seg_evict", evicted_now);
-                nvs_commit(nh);
-                nvs_close(nh);
-            }
-        }
-        ESP_LOGW(TAG, "ring: evicted seg_%05" PRIu32 ".aswf (evicted total=%" PRIu32 ")",
-                 oldest, evicted_now);
+    size_t total = 0, used = 0;
+    if (esp_littlefs_info("storage", &total, &used) != ESP_OK || total == 0)
+        return false;
+
+    uint64_t segs = 0;
+    LOCK();
+    for (int i = 0; s_seg_reg && i < WF_REG_CAP; i++) {
+        if (s_seg_reg[i].valid)
+
+            segs += ((uint64_t)s_seg_reg[i].bytes + 4095u) / 4096u * 4096u;
     }
+    UNLOCK();
+
+    if (!wf_free_trusted(total, used, segs, WF_FLASH_RESERVE))
+        return false;
+
+    /* No credit for the open segment: after per-row fsync LittleFS counts it once. */
+    *out = (uint32_t)wf_v7_effective_free(total, used, 0);
+    return true;
 }
 
-/* #FW-65: BSS, not httpd stack — 256×24 = 6 KiB (same size that overflowed
- * h_segments when it was a local). Only touched under FSLOCK. */
-static char s_clear_names[WF_SEG_REG_MAX][24];
+static bool evict_oldest(void)
+{
+    uint32_t oldest = seg_oldest_completed(false); /* ring may delete zombie */
+    if (oldest == 0xFFFFFFFFu) return false;   // только открытый/пусто — выйти
+    char p[64];
+    seg_path(p, sizeof(p), oldest);
+    // #REC-12 (sweep-A): отметка «удаляется» ДО отпускания FSLOCK — читатель не
+    // запинит этот файл в окне unlink; запинен уже (между выбором и отметкой) — выходим,
+    // как при неудачном unlink: следующий вызов выберет другой (пиненные пропускаются).
+    if (!pin_unlink_begin(oldest)) return false;
+    /* Release FS lock across quiet wait + unlink (can take seconds). */
+    FSUNLOCK();
+    bool removed = quiet_unlink_path(p);
+    FSLOCK();
+    pin_unlink_end(oldest);
+    if (!removed) return false;                // same oldest would spin forever
+    if (oldest == s_seg_zombie) {
+        s_seg_zombie = 0xFFFFFFFFu;
+        s_seg_evicted_delivered++;             // ASWF v6: вытеснен уже доставленный push-выгрузкой
+    }
+    LOCK();
+    // #FW-57: seg_lost НЕ трогаем здесь — это безопасное вытеснение (данные уже
+    // скачаны/устарели), не потеря. Раньше оба события шли в одно поле seg_dropped.
+    s_status.seg_evicted++;
+    uint32_t evicted_now = s_status.seg_evicted;
+    if (s_status.seg_count) s_status.seg_count--;
+    reg_remove(oldest);                        // #FW-60: вытеснен кольцом — из реестра тоже
+    s_status.flash_full = true;                // индикатор: кольцо хоть раз сработало
+    UNLOCK();
+    // #FW-56: персист СРАЗУ, а не при открытии следующего сегмента: вытеснение идёт в
+    // СЕРЕДИНЕ сегмента, и ребут до открытия следующего уносил счётчик (наблюдалось 1 -> 0).
+    // Цена приемлема: рядом только что отработал unlink ~1 МБ (секунды).
+    {
+        nvs_handle_t nh;
+        if (nvs_open(WF_SETTINGS_NS, NVS_READWRITE, &nh) == ESP_OK) {
+            nvs_set_u32(nh, "seg_evict", evicted_now);
+            nvs_commit(nh);
+            nvs_close(nh);
+        }
+    }
+    ESP_LOGW(TAG, "ring: evicted seg_%05" PRIu32 ".aswf (evicted total=%" PRIu32 ")",
+             oldest, evicted_now);
+    return true;
+}
+
+// Кольцо keep-last: пока на Flash меньше need байт либо реестр полон (WF_SEG_REG_MAX), а нужен новый
+// файл, — удалять старейший ЗАВЕРШЁННЫЙ сегмент. Текущий открытый не трогаем. (под s_fs_lock)
+// Неизвестное свободное место (ошибка замера) — не «места нет»: ничего не удаляется.
+static void make_room(uint32_t need)
+{
+    /* audit F3: no registry (its allocation failed at init) means nothing is known about the files:
+     * a full registry would be counted forever and every completed segment deleted. Delete nothing;
+     * the writer stores no row either (seg_write_row counts a write error per row, second pass F-B). */
+    static bool s_noreg_logged;
+    if (!s_seg_reg) {
+        if (!s_noreg_logged) ESP_LOGE(TAG, "segment registry missing: recording off, nothing is evicted");
+        s_noreg_logged = true;
+        return;
+    }
+    static bool s_unknown_logged;
+    for (;;) {
+        uint32_t before = 0, after = 0;
+        bool known = flash_free_bytes(&before);
+        if (!known && !s_unknown_logged)
+            ESP_LOGE(TAG, "free space unknown: nothing is evicted");
+        s_unknown_logged = !known;
+        bool space_short = known && before < need;
+        LOCK();
+        bool slot_short = !s_seg_fp && reg_free_slot() < 0;   /* a new file is about to be opened, the registry is full */
+        UNLOCK();
+        if (!space_short && !slot_short) return;
+        if (pin_any_unlinking()) return;   /* another task is deleting a segment right now: its space and slot are about to be freed */
+        if (!evict_oldest()) return;
+        if (space_short && (!flash_free_bytes(&after) || after <= before)) {
+            ESP_LOGE(TAG, "ring: eviction did not free space (%" PRIu32 " -> %" PRIu32 " B), stop", before, after);
+            return;
+        }
+    }
+}
+#define WF_CLEAR_NAME_LEN 24
 static void *fw_opendir(void *ctx, const char *path)
 {
     (void)ctx;
@@ -1089,12 +1010,21 @@ static int seg_count_on_disk(void)
     return wf_seg_count_on_disk(&ops, WF_SEG_DIR);
 }
 
+/* #FW-65: the name list (256x24 = 6 KiB) lives in PSRAM for the call only. Called under FSLOCK. */
 static int seg_delete_all(void)
 {
     wf_dir_ops_t ops = fw_dir_ops();
-    return wf_seg_delete_all(&ops, WF_SEG_DIR,
-                             (char *)s_clear_names, sizeof(s_clear_names[0]),
-                             WF_SEG_REG_MAX, WF_SEG_CLEAR_PASSES);
+
+    char *names = heap_caps_malloc(WF_SEG_REG_MAX * WF_CLEAR_NAME_LEN, MALLOC_CAP_SPIRAM);
+    if (names == NULL)
+        return -1; /* nothing is deleted, Clear reports "incomplete" */
+
+    int rc = wf_seg_delete_all(&ops, WF_SEG_DIR, names,
+                               WF_CLEAR_NAME_LEN, WF_SEG_REG_MAX,
+                               WF_SEG_CLEAR_PASSES);
+
+    heap_caps_free(names);
+    return rc;
 }
 
 // Определить stride и payload-offset существующего сегмента по JSON-шапке.
@@ -1133,56 +1063,58 @@ static long seg_payload_offset(FILE *f)
 
 // #FW-57: NVS-персист seg_lost сразу при обнаружении (как seg_evicted в make_room) —
 // откладывать до следующего события нельзя, иначе ребут в узком окне унесёт счётчик.
-static void persist_seg_lost_if_any(uint32_t lost, uint32_t lost_total)
-{
-    if (!lost) return;
-    nvs_handle_t nh;
-    if (nvs_open(WF_SETTINGS_NS, NVS_READWRITE, &nh) == ESP_OK) {
-        nvs_set_u32(nh, "seg_lost", lost_total);
-        nvs_commit(nh);
-        nvs_close(nh);
-    }
-    ESP_LOGW(TAG, "seg reconcile: %" PRIu32 " segment(s) LOST this boot (total lost=%" PRIu32 ")",
-             lost, lost_total);
-}
+
 
 // #FW-60: вытащить seg_seq/started_at из шапки УЖЕ ОТКРЫТОГО файла — единственное место,
 // где реестр читает flash (один раз за буте, а не на каждый HTTP-запрос). Не нашли поле —
 // оставляем 0: листинг отдаст null, как и раньше при нечитаемой шапке.
 static void seg_read_ids_open(FILE *f, uint32_t *seq, int64_t *started)
 {
-    // Читаем шапку ЦЕЛИКОМ в уже существующий статический буфер s_hdr: поля лежат
-    // не в начале JSON (замер на реальном файле: "seg_seq" на смещении 830,
-    // "started_at" на 886 — после длинного списка описаний полей формата), поэтому
-    // первая редакция с 512-байтовым окном не находила их и молча отдавала null.
-    // s_hdr свободен: он нужен только для СБОРКИ шапки при открытии сегмента, а
-    // реконсиляция работает под тем же s_fs_lock и сегментов не открывает.
-    *seq = 0; *started = 0;
-    // #FW-61: проверка сигнатуры и факта разбора числа — восстановлены. Они были в
-    // удалённой wf_seg_read_ids и исчезли молча: при усечённой шапке ключ может попасть
-    // в прочитанное, а цифры — нет, и strtoul вернул бы 0 как достоверное значение.
+    // Поля лежат не в начале JSON ("seg_seq" на смещении 830, "started_at" на 886), поэтому шапка читается целиком. Буфер — в PSRAM на время вызова; нет памяти — поля остаются 0 (листинг отдаст null).
+    *seq = 0;
+    *started = 0;
+
+    // #FW-61: сигнатура и факт разбора числа проверяются: при усечённой шапке ключ может попасть в прочитанное, а цифры — нет.
     char sig[4];
-    if (fseek(f, 0, SEEK_SET) != 0) return;
-    if (fread(sig, 1, 4, f) != 4 || memcmp(sig, "ASWF", 4) != 0) return;
-    if (fseek(f, 8, SEEK_SET) != 0) return;          // 8 = "ASWF" + uint32 reserve
-    size_t n = fread(s_hdr, 1, WF_HDR_RESERVE - 1, f);
-    if (n < 32) return;
-    s_hdr[n] = '\0';
-    char *end;
-    char *p = strstr(s_hdr, "\"seg_seq\":");
-    if (p) { unsigned long v = strtoul(p + 10, &end, 10); if (end != p + 10) *seq = (uint32_t)v; }
-    p = strstr(s_hdr, "\"started_at\":");
-    if (p) { long long v = strtoll(p + 13, &end, 10); if (end != p + 13) *started = (int64_t)v; }
+    if (fseek(f, 0, SEEK_SET) != 0)
+        return;
+    if (fread(sig, 1, 4, f) != 4 || memcmp(sig, "ASWF", 4) != 0)
+        return;
+    // 8 = "ASWF" + uint32 reserve
+    if (fseek(f, 8, SEEK_SET) != 0)
+        return;
+
+    char *hdr = heap_caps_malloc(WF_HDR_RESERVE, MALLOC_CAP_SPIRAM);
+    if (hdr == NULL)
+        return;
+
+    size_t n = fread(hdr, 1, WF_HDR_RESERVE - 1, f);
+    if (n >= 32) {
+        hdr[n] = '\0';
+
+        const char *p = strstr(hdr, "\"seg_seq\":");
+        if (p != NULL) {
+            char *end;
+            unsigned long v = strtoul(p + 10, &end, 10);
+            if (end != p + 10)
+                *seq = (uint32_t)v;
+        }
+
+        p = strstr(hdr, "\"started_at\":");
+        if (p != NULL) {
+            char *end;
+            long long v = strtoll(p + 13, &end, 10);
+            if (end != p + 13)
+                *started = (int64_t)v;
+        }
+    }
+
+    heap_caps_free(hdr);
 }
 
 // #FW-61: размер ТЕКУЩЕГО (пишущегося) сегмента по числу строк. Здесь формула законна:
 // открытый сегмент всегда создан ЭТОЙ прошивкой, значит геометрия v5. Для завершённых и
 // восстановленных с flash файлов размер берётся stat'ом — там версия может быть любой.
-static inline uint32_t seg_bytes_for_rows(uint32_t rows)
-{
-    return rows * (uint32_t)WF_ROW_STRIDE + (uint32_t)WF_SEG_HEADER + (uint32_t)WF_BASELINE_BYTES;
-}
-
 // #FW-61: закрыть в реестре сегмент, брошенный аварийно (сбой записи строки). Файл
 // остался на flash с уцелевшими строками, поэтому помечаем его завершённым с фактическим
 // размером — иначе приёмник, берущий только finalized, обойдёт его стороной, и кольцо
@@ -1198,101 +1130,119 @@ static void seg_reg_close_dropped(uint32_t idx, uint32_t rows)
     LOCK();
     reg_mark_finalized(idx, rows, bytes);
     int ri = reg_find(idx);
-    if (ri >= 0) { s_seg_reg[ri].clean = WF6_CLEAN_FALSE; s_seg_reg[ri].fin_err = WF_FIN_ROW_WRITE | WF_FIN_NOT_FINALIZED; }
+    if (ri >= 0) { s_seg_reg[ri].clean = WF6_CLEAN_FALSE;
+        /* F18: the real reason; callers reset s_seg_row_err afterwards */
+        s_seg_reg[ri].fin_err = (uint8_t)(s_seg_row_err | WF_FIN_NOT_FINALIZED); }
     s_status.seg_count++;   // файл остаётся завершённым — счётчик обязан это отражать
     UNLOCK();
 }
-// boot-реконсиляция: пройти каталог, для каждого сегмента rows = из размера файла.
-// rows==0 → удалить огрызок. Шапки НЕ патчатся (#FW-14: saved_rows=0 = derive-from-
-// size, патч = COW-заморозка #FW-8). Восстановить s_seg_next/seg_count. (под s_fs_lock)
+
+typedef struct {
+    uint32_t rows, seq;
+    int64_t started;
+    uint8_t format, clean;
+    wf_seg_info_t info;   // 1.2.45: сведения о записи по строкам файла
+    bool rid_ok;          // 1.2.45: record_id из шапки ASWF 7
+    uint8_t rid[16];
+
+} seg_scan_t;
+static seg_scan_t seg_scan(FILE *f, uint32_t idx, uint32_t bytes)
+{
+    seg_scan_t out = {0};
+    uint8_t sig[4];
+    rewind(f);
+    if (fread(sig, 1, sizeof sig, f) != sizeof sig) return out;
+    if (!memcmp(sig, "ASW7", 4)) {
+        out.format = 7; out.seq = idx; out.clean = WF6_CLEAN_FALSE;
+        {   /* 1.2.45: record_id from the header prefix + JSON; the reader below starts after the signature again */
+            uint8_t hb[WF_SEG_RID_PROBE];
+            rewind(f);
+            size_t hn = fread(hb, 1, sizeof hb, f);
+            out.rid_ok = wf_seg_rid_parse(hb, hn, out.rid);
+            if (fseek(f, 4, SEEK_SET) != 0) return out;
+        }
+        wf_v7_cursor_t c;
+        if (!wf_v7_read_open(f, &c)) return out;
+        wf_v7_record_t row;
+        while (wf_v7_read_next(f, &c, NULL, 0, &row) == 1) {
+            wf_seg_info_row(&out.info, row.end_ticks, row.duration_us, row.session, row.seq);
+            if (c.rows == 1 && row.end_ticks != INT64_MIN &&
+                row.duration_us <= (uint64_t)INT64_MAX / 10u &&
+                row.end_ticks >= (int64_t)(row.duration_us * 10u))
+                out.started = (row.end_ticks - (int64_t)(row.duration_us * 10u)) / INT64_C(10000000);
+        }
+        out.rows = c.rows;
+        out.clean = c.completed ? WF6_CLEAN_TRUE : WF6_CLEAN_FALSE;
+        return out;
+    }
+    if (memcmp(sig, "ASWF", 4)) return out;
+    out.format = (uint8_t)seg_detect_version(f);
+    uint32_t stride = seg_detect_stride(f);
+    long payload = (long)bytes - seg_payload_offset(f);
+    out.rows = payload > 0 && stride ? (uint32_t)(payload / stride) : 0;
+    uint8_t tail[ASWF6_TRAILER];
+    bool got = payload >= ASWF6_TRAILER && fseek(f, -(long)sizeof tail, SEEK_END) == 0 &&
+               fread(tail, 1, sizeof tail, f) == sizeof tail;
+    out.clean = wf6_clean(stride, payload, got ? tail : NULL);
+    seg_read_ids_open(f, &out.seq, &out.started);
+    return out;
+}
+
+/* Startup is strictly read-only for existing segments, including partial headers.
+ * finalized means inactive/downloadable; clean describes actual on-disk closure. */
 static void seg_reconcile(void)
 {
-    mkdir(WF_SEG_DIR, 0777);                      // гарантировать каталог
+    mkdir(WF_SEG_DIR, 0777);
     DIR *d = opendir(WF_SEG_DIR);
-    uint32_t maxidx = 0, completed = 0, lost = 0;
-    uint32_t flash_max_seq = 0;                   // P-042: максимум seg_seq по шапкам
+    uint32_t maxidx = 0, completed = 0, unclosed = 0, flash_max_seq = 0;
     bool any = false;
+    LOCK(); reg_clear_all(); UNLOCK();
     if (d) {
         struct dirent *e;
-        char p[80];
         while ((e = readdir(d)) != NULL) {
             uint32_t idx;
             if (!seg_name_index(e->d_name, &idx)) continue;
-            snprintf(p, sizeof(p), WF_SEG_DIR "/%.32s", e->d_name);  // имя ≤24 (seg_name_index), %.32s = доказуемая граница для -Wformat-truncation
+            if (!any || idx > maxidx) maxidx = idx;
+            any = true;
+            char path[80]; seg_path(path, sizeof path, idx);
             struct stat sb;
-            if (stat(p, &sb) != 0) continue;
-            FILE *f = fopen(p, "rb");
+            if (stat(path, &sb) != 0) continue;
+            FILE *f = fopen(path, "rb");
             if (!f) continue;
-            uint32_t stride = seg_detect_stride(f);   // v3=16402, v2=16386, v1=16384
-            long poff = seg_payload_offset(f);         // v3=36872, v1/v2=4104
-            long payload = (long)sb.st_size - poff;
-            uint32_t rows = payload > 0 ? (uint32_t)(payload / stride) : 0;
-            // ASWF v6: clean = на конце файла действующий трейлер (v<=5 -> null)
-            uint8_t last64[ASWF6_TRAILER];
-            bool got64 = payload >= ASWF6_TRAILER && fseek(f, -(long)ASWF6_TRAILER, SEEK_END) == 0 &&
-                         fread(last64, 1, sizeof(last64), f) == sizeof(last64);
-            uint8_t clean = wf6_clean(stride, payload, got64 ? last64 : NULL);
-            // P-042 (sweep-A): шапку читаем ДО решения об удалении огрызка — его seg_seq
-            // тоже уже выдан (огрызок мог быть последним открытым), иначе номер повторится.
-            uint32_t rseq; int64_t rstart;
-            seg_read_ids_open(f, &rseq, &rstart);
-            flash_max_seq = wf_seg_seq_fold_max(flash_max_seq, rseq);
-            if (rows == 0) {
-                // #FW-54 (I2): молчаливое удаление здесь стоило потери открытого
-                // сегмента при ребуте (P-016). Причина и арифметика — в журнал.
-                // #FW-57: и в счётчик seg_lost (см. хвост функции) — консервативно,
-                // reconcile не отличает «был пуст с начала» от «строки на flash,
-                // fsync не успел» (P-016 root cause).
-                ESP_LOGW(TAG, "reconcile DROP %s: size=%ld poff=%ld stride=%" PRIu32 " -> rows=0",
-                         e->d_name, (long)sb.st_size, poff, stride);
-                fclose(f); unlink(p); lost++; continue;
-            }
-            // #FW-60: наполнить реестр, пока файл открыт. Все найденные реконсиляцией
-            // сегменты завершены по определению (открытый после ребута не продолжается,
-            // #REC-6 пишет в НОВЫЙ файл), поэтому finalized=true. rseq/rstart прочитаны выше.
+            seg_scan_t scan = seg_scan(f, idx, (uint32_t)sb.st_size);
             fclose(f);
+            if (scan.format == 7 && scan.clean != WF6_CLEAN_TRUE && wf_v7_recover_file(path) &&
+                stat(path, &sb) == 0 && (f = fopen(path, "rb"))) { /* rescan the recovered file */
+                scan = seg_scan(f, idx, (uint32_t)sb.st_size); fclose(f);
+            }
+            if (scan.format == 7 && scan.clean != WF6_CLEAN_TRUE) unclosed++;
+            else if ((scan.format == 6 && scan.clean == WF6_CLEAN_FALSE) || !scan.format) unclosed++;
+            flash_max_seq = wf_seg_seq_fold_max(flash_max_seq, scan.seq);
             LOCK();
-            reg_add(idx, rseq, rstart);
-            // #FW-61: размер берём из уже сделанного stat — он ТОЧЕН для любой версии
-            // формата, включая pre-v5 файлы, пережившие обновление прошивки.
-            reg_mark_finalized(idx, rows, (uint32_t)sb.st_size);
+            reg_add(idx, scan.seq, scan.started);
+            reg_mark_finalized(idx, scan.rows, (uint32_t)sb.st_size);
             int ri = reg_find(idx);
             if (ri >= 0) {
-                s_seg_reg[ri].clean = clean;
-                s_seg_reg[ri].fin_err = clean == WF6_CLEAN_FALSE ? WF_FIN_NOT_FINALIZED : 0;
+                s_seg_reg[ri].format = scan.format;
+                s_seg_reg[ri].clean = scan.clean;
+                s_seg_reg[ri].fin_err = scan.clean == WF6_CLEAN_FALSE ? WF_FIN_NOT_FINALIZED : 0;
+                reg_set_info(idx, &scan.info);   // 1.2.45
+                reg_set_rid(idx, scan.rid_ok, scan.rid);
+
             }
             UNLOCK();
             completed++;
-            if (!any || idx > maxidx) { maxidx = idx; any = true; }
         }
         closedir(d);
     }
-    s_seg_next = any ? maxidx + 1 : 0;
-    s_seg_cur  = 0xFFFFFFFFu;
-    s_seg_fp   = NULL;
-    s_seg_rows = 0;
-    s_seg_prep_done = false;
-    // P-042 (sweep-A): после стирания NVS (factory.bin по 0x0) s_seg_seq == 0 — продолжаем
-    // с максимума по шапкам живых сегментов, а не с 1 поверх них (wf_seg_seq.h).
-    {
-        uint32_t resumed = wf_seg_seq_resume(s_seg_seq, flash_max_seq);
-        if (resumed != s_seg_seq)
-            ESP_LOGW(TAG, "seg_seq restored from flash headers: NVS=%" PRIu32 " -> %" PRIu32,
-                     s_seg_seq, resumed);
-        s_seg_seq = resumed;
-    }
-    // #FW-57: seg_lost — накопительный (как seg_evicted), НЕ обнуляется ребутом:
-    // молчаливое обнуление счётчика ПОТЕРЬ ребутом — тот же класс дефекта
-    // наблюдаемости, что породил ложный P-015 для seg_evicted, здесь цена выше.
+    s_seg_next = any ? (maxidx == UINT32_MAX ? UINT32_MAX : maxidx + 1u) : 0;
+    s_seg_cur = UINT32_MAX; s_seg_fp = NULL; s_seg_rows = 0;
+    s_seg_seq = wf_seg_seq_resume(s_seg_seq, flash_max_seq);
     LOCK();
-    // #FW-60: реестр наполнен выше по ходу обхода; здесь только сверка инварианта
-    // «реестр == seg_count». Расхождение означает пропущенную точку обновления.
     s_status.seg_count = completed;
-    s_status.seg_lost  += lost;
-    uint32_t lost_total = s_status.seg_lost;
+    s_status.unclosed_at_start = unclosed;
     UNLOCK();
-    persist_seg_lost_if_any(lost, lost_total);
-    ESP_LOGI(TAG, "seg reconcile: %" PRIu32 " segments, next=%" PRIu32, completed, s_seg_next);
+    ESP_LOGI(TAG, "segment scan: %" PRIu32 " files, %" PRIu32 " unclosed", completed, unclosed);
 }
 
 // ----------------------------------------------------------------------------
@@ -1311,6 +1261,18 @@ void spectrogram_init(void)
     s_lock    = xSemaphoreCreateMutex();
     s_fs_lock = xSemaphoreCreateMutex();
     memset(&s_status, 0, sizeof(s_status));
+    // 1.2.45: реестр сегментов — в PSRAM (освобождает ~10 КБ внутренней памяти), запасной путь — куча
+    if (!s_seg_reg) s_seg_reg = heap_caps_calloc(WF_REG_CAP, sizeof(wf_seg_reg_t), MALLOC_CAP_SPIRAM);
+    if (!s_seg_reg) s_seg_reg = calloc(WF_REG_CAP, sizeof(wf_seg_reg_t));
+    if (!s_seg_reg)   /* audit F3: loud refusal - no recording, no eviction (make_room), no rebuild */
+        ESP_LOGE(TAG, "seg registry alloc failed (%u B): flash recording OFF", (unsigned)(WF_REG_CAP * sizeof(wf_seg_reg_t)));
+    /* Verify the persistent quiet mutex before owning any writer stream.
+     * Once initialized it is not destroyed; close never falls back to unlocked I/O. */
+    if (!flash_quiet_writer_lock(portMAX_DELAY)) {
+        ESP_LOGE(TAG, "flash quiet mutex unavailable");
+        return;
+    }
+    flash_quiet_writer_unlock();
     s_status.interval_sec = WF_INTERVAL_DEFAULT;
     s_status.persist      = true;
     settings_load();   // #FW-15: поверх дефолтов — сохранённые настройки из NVS
@@ -1341,7 +1303,8 @@ void spectrogram_init(void)
     s_snap     = heap_caps_malloc(sizeof(spectrum_data_t), MALLOC_CAP_SPIRAM);
     s_wf_snap  = heap_caps_malloc(sizeof(spectrum_data_t), MALLOC_CAP_SPIRAM);
     s_fs_buf   = heap_caps_malloc(WF_ROW_BYTES, MALLOC_CAP_SPIRAM);   // #FW-6 consumer
-    s_row_pack = heap_caps_malloc(WF_ROW_STRIDE, MALLOC_CAP_SPIRAM);  // AUD-ASW126 #5
+    s_row_pack = heap_caps_malloc(WF_V7_WORK_BYTES, MALLOC_CAP_SPIRAM);  // SDK frame stays off stack
+    s_g64      = heap_caps_malloc(WF_V7_PACK_BYTES(WF_CHANNELS), MALLOC_CAP_SPIRAM);  // 1.2.44: row encoder output
     // v3: baseline (32 КБ) — не критично, пишем нули если нет PSRAM
     s_baseline = heap_caps_calloc(WF_CHANNELS, sizeof(uint32_t), MALLOC_CAP_SPIRAM);
     if (!s_baseline) ESP_LOGW(TAG, "baseline alloc failed — zeros on start");
@@ -1349,7 +1312,7 @@ void spectrogram_init(void)
     s_dose_lut = heap_caps_malloc(WF_CHANNELS * sizeof(float), MALLOC_CAP_SPIRAM);
     if (!s_dose_lut) ESP_LOGW(TAG, "dose_lut alloc failed — curve disabled");
 
-    if (!s_ring || !s_dur || !s_temp || !s_prev || !s_row || !s_snap || !s_wf_snap || !s_fs_buf || !s_row_pack || !s_meta) {
+    if (!s_ring || !s_dur || !s_temp || !s_prev || !s_row || !s_snap || !s_wf_snap || !s_fs_buf || !s_row_pack || !s_g64 || !s_meta) {
         ESP_LOGE(TAG, "PSRAM alloc failed");
         s_status.ready = false;
         return;
@@ -1389,148 +1352,95 @@ static wf_open_backoff_t s_open_backoff;    // pause between failed segment open
 static uint32_t          s_seg_open_fail;   // number of failed segment opens
 static bool seg_write_row(const uint8_t *row, uint16_t dur, float temp, const wf_row_meta_t *meta, uint32_t g, uint32_t row_epoch)
 {
-    FSLOCK();
-    if (!wf_row_is_current(row_epoch, s_wf_epoch)) { FSUNLOCK(); return true; }   // row of a previous recording session
-    /* ASWF v6: inside one segment row_seq grows strictly by 1; a gap closes the file */
-    if (s_seg_fp && (wf6_must_close(&s_v6, s_seg_rows, g) || s_seg_rec_session != s_v6.rec_session)) {
-        if (!seg_finalize()) { FSUNLOCK(); return false; }   // файл не закрыт: строку не писать, повтор позже
-        wait_after_seg_close();
+    if (!s_seg_reg) {   /* second pass F-B: no registry - no row is stored; a write error per row, visible in the status */
+        LOCK();
+        s_status.write_errors++;
+        UNLOCK();
+        return false;
     }
-    // #FW-14: здесь только ролловер по строкам; возрастной (10 мин,
-    // WF_SEG_MAX_AGE_SEC) живёт в цикле wf_fs_task — при interval > возраста
-    // проверка в write-пути ждала бы следующей строки часами, файл висел открытым.
-    // Огрызок теперь дёшев (без патча шапки, saved_rows=0 = derive-from-size),
-    // растягивать возраст до 64*interval (#FW-8) больше незачем.
-    if (s_seg_fp) {
+    (void)temp; /* Unsupported metadata remains in the live RAM/export path. */
+    uint8_t code = 2;   /* 1.2.44: G64 when shorter than RAW16; encoded outside FSLOCK */
+    uint32_t plen = s_g64 ? wf_v7_pack_row((const uint16_t *)row, WF_CHANNELS, s_g64,
+                                           WF_V7_PACK_BYTES(WF_CHANNELS), &code) : 0;
+    const uint8_t *payload = plen ? s_g64 : row;
+    if (!plen) { code = 2; plen = WF_ROW_BYTES; }
+    FSLOCK();
+    if (!wf_row_is_current(row_epoch, s_wf_epoch)) { FSUNLOCK(); return true; }
+    int64_t ph[4] = { esp_timer_get_time() };
+    bool rotate = s_seg_fp && (wf6_must_close(&s_v6, s_seg_rows, g) ||
+                  s_seg_rec_session != s_v6.rec_session ||
+                  ph[0] - s_seg_opened_us >= wf_seg_max_age_us(WF_SEG_MAX_AGE_SEC, s_seg_interval) ||   /* F14: segment age max(3600 s, 4 intervals), checked when a row arrives */
+                  wf_v7_rotate_before(&s_v7, plen, WF_SEG_MAX_BYTES));
+    if (s_seg_fp && !rotate) {
         spectrum_get_meta(s_snap);
         LOCK(); uint32_t iv = s_status.interval_sec; UNLOCK();
-        if (wf_seg_params_changed(s_seg_interval, iv, s_seg_has_cal, s_seg_cal,
-                                  calib_export_present(s_snap), s_snap->calibration, CALIB_COEFFS)) {
-            ESP_LOGW(TAG, "interval/calibration changed: closing segment");
-            s_seg_close_flags |= 1u;
-            if (!seg_finalize()) { FSUNLOCK(); return false; }   // файл не закрыт: строку не писать, повтор позже
-            wait_after_seg_close();
-        }
+        rotate = wf_seg_params_changed(s_seg_interval, iv, s_seg_has_cal, s_seg_cal,
+                      calib_export_present(s_snap), s_snap->calibration, CALIB_COEFFS) ||
+                 s_seg_cal_n != seg_cal_n(s_snap) ||
+                 memcmp(s_seg_serial, s_snap->serial_number, sizeof s_seg_serial) != 0;
     }
-    if (s_seg_fp && s_seg_rows >= WF_SEG_MAX_ROWS) {
-        if (!seg_finalize()) { FSUNLOCK(); return false; }   // файл не закрыт: строку не писать, повтор позже
-        /* fclose of ~1 MiB segment can starve USB; drain 2 quiet windows
-         * before fopen/baseline of the next segment (class B at rollover). */
+    if (rotate) {
+        (void)seg_finalize(); /* Failed closure is preserved; next row uses a new file. */
         wait_after_seg_close();
     }
-    make_room((uint32_t)WF_ROW_STRIDE + WF_FLASH_RESERVE);   // страховка (обычно место уже есть — #FW-8)
-    if (!wf_row_is_current(row_epoch, s_wf_epoch)) { FSUNLOCK(); return true; }   // row of a previous recording session
+    ph[1] = esp_timer_get_time();
+    make_room(WF_ROW_BYTES + 512u + WF_FLASH_RESERVE);
+    ph[2] = esp_timer_get_time();
+    if (!wf_row_is_current(row_epoch, s_wf_epoch)) { FSUNLOCK(); return true; }
     if (!s_seg_fp && wf_open_may_try(&s_open_backoff, esp_timer_get_time())) {
         s_open_row_seq = g;
         bool opened = seg_open_new();
         wf_open_result(&s_open_backoff, opened, esp_timer_get_time());
-        if (opened) v6_seg_reset();
+        if (opened) { v6_seg_reset(); s_seg_opened_us = esp_timer_get_time(); }
         else { s_seg_open_fail++; wf6_note_cause(&s_v6, ASWF6_F_GAP_OPEN_FAIL); }
     }
     if (!s_seg_fp) { FSUNLOCK(); return false; }
-    if (s_seg_fp) {
-        v6_row_pack(s_row_pack, row, dur, temp,
-                    meta->dose, meta, g);   // доза посчитана один раз при захвате строки (wf_task): сегмент и export берут одно значение
-        bool ok = fwrite_quiet_slices(s_seg_fp, s_row_pack, WF_ROW_STRIDE);
-        if (!ok) {
-            s_seg_row_err |= WF_FIN_ROW_WRITE;
-            ESP_LOGE(TAG, "seg row write failed — drop segment");
-            fclose(s_seg_fp); s_seg_fp = NULL;
-            // #FW-61: файл ОСТАЁТСЯ на flash с уже записанными строками — значит и в
-            // реестре он обязан остаться ЗАВЕРШЁННЫМ, иначе приёмник (берёт только
-            // finalized) его никогда не заберёт, и кольцо сотрёт годные измерения.
-            // До этой правки запись висела finalized=false навсегда: s_seg_cur здесь
-            // сбрасывается, поэтому и признак «это открытый сегмент» больше не работал.
-            seg_reg_close_dropped(s_seg_cur, s_seg_rows);
-            wf6_note_lost(&s_v6, 1, ASWF6_F_GAP_WRITE_FAIL);
-            v6_seg_finalized(WF_FIN_ROW_WRITE | WF_FIN_NOT_FINALIZED);
-            s_seg_row_err = 0;
-            s_seg_cur = 0xFFFFFFFFu; s_seg_rows = 0;
-            s_seg_prep_done = false;
-            FSUNLOCK();
-            return true;
-        }
-        /* fwrite already landed in the FILE buffer. Never re-fwrite on lock
-         * contention (would duplicate the row) — only retry fflush. */
-        bool locked = false;
-        for (int attempt = 0; attempt < 4 && !locked; attempt++) {
-            wait_flash_quiet();
-            locked = flash_quiet_writer_lock(flash_quiet_writer_lock_ticks());
-        }
-        if (!locked) {
-            ESP_LOGW(TAG, "seg row fflush deferred (writer lock) — row kept buffered");
-            v6_row_account(meta, g);
-            s_seg_rows++;
-            LOCK();
-            s_status.flash_rows++;
-            reg_update_open(s_seg_cur, s_seg_rows, seg_bytes_for_rows(s_seg_rows),
-                            g + 1);  // #FW-61; #FW-19: строка g=g записана
-            UNLOCK();
-            FSUNLOCK();
-            return true;
-        }
-        if (fflush(s_seg_fp) != 0) {
-            s_seg_row_err |= WF_FIN_ROW_WRITE;
-            ESP_LOGE(TAG, "seg row fflush failed — drop segment");
-            fclose(s_seg_fp); s_seg_fp = NULL;
-            seg_reg_close_dropped(s_seg_cur, s_seg_rows);   // #FW-61, см. ветку fwrite выше
-            wf6_note_lost(&s_v6, 1, ASWF6_F_GAP_WRITE_FAIL);
-            v6_seg_finalized(WF_FIN_ROW_WRITE | WF_FIN_NOT_FINALIZED);
-            s_seg_row_err = 0;
-            s_seg_cur = 0xFFFFFFFFu; s_seg_rows = 0;
-            s_seg_prep_done = false;
-            flash_quiet_writer_unlock();
-            FSUNLOCK();
-            return true;
-        }
-        v6_row_account(meta, g);
-        s_seg_rows++;
-        LOCK();
-        s_status.flash_rows++;
-        reg_update_open(s_seg_cur, s_seg_rows, seg_bytes_for_rows(s_seg_rows),
-                            g + 1);  // #FW-61; #FW-19: строка g=g записана
-        UNLOCK();
-        /* #FW-63: сброс метаданных не реже WF_FSYNC_MIN_SEC — и при живом USB тоже.
-         * Прежняя оговорка «fflush хватает для size-derived rows» опровергнута
-         * логом платы: оборванный сегмент читался как size=0 и терялся целиком.
-         * Длительность меряется и логируется при превышении 100 мс — это та самая
-         * заморозка кэша, ради которой fsync когда-то и отключили; молчать о ней
-         * нельзя, иначе цена правки останется непроверенной. */
-        int64_t now_fs = esp_timer_get_time();
-        if (wf_fsync_due(now_fs, s_seg_last_fsync_us)) {
-            int64_t t0_fs = now_fs;
-            if (fsync(fileno(s_seg_fp)) != 0) {
-                s_seg_row_err |= WF_FIN_ROW_FSYNC;
-                ESP_LOGE(TAG, "seg row fsync failed");
-            }
-            int64_t dt_fs = esp_timer_get_time() - t0_fs;
-            s_seg_last_fsync_us = now_fs;
-            if (dt_fs > 100000)
-                ESP_LOGW(TAG, "seg fsync took %lld ms (row %" PRIu32 ")",
-                         (long long)(dt_fs / 1000), s_seg_rows);
-        }
-        flash_quiet_writer_unlock();
-        // #FW-8: место под хвост текущего сегмента + весь следующий освобождаем
-        // ЗАРАНЕЕ, в середине сегмента. Иначе unlink 1МБ кольцом (десятки секунд
-        // стираний Flash с заморозкой кэша) фазово совпадал с ролловером
-        // finalize+create → USB-приём терял секундный пакет прибора → строки
-        // границы сегмента получали dur 4/6 вместо 5 (тёмные полосы каждые
-        // 64 строки, #VIEW-9). Разнос по фазе дробит burst; недобор среза в
-        // середине, если и случится, честно ложится в поле dur (v2).
-        // #FW-8-FIX (2026-08-15, P-006): было строгое `== WF_SEG_PREP_ROW` — путь
-        // отложенного fflush (см. выше, `s_seg_rows++` без прохода сюда) мог перескочить
-        // ровно эту строку, и триггер для сегмента не срабатывал вовсе. `>=` + защёлка
-        // `s_seg_prep_done` восстанавливает exactly-once без чувствительности к пропуску
-        // одной итерации. Второй, независимый путь недостижимости (interval_sec настолько
-        // большой, что сегмент закрывается по возрасту раньше 32-й строки) закрыт отдельным
-        // симметричным триггером ПО ВРЕМЕНИ в wf_fs_task (см. ниже).
-        if (!s_seg_prep_done && s_seg_rows >= WF_SEG_PREP_ROW) {
-            uint32_t rows_ahead = (WF_SEG_MAX_ROWS - s_seg_rows) + WF_SEG_MAX_ROWS;
-            make_room(rows_ahead * (uint32_t)WF_ROW_STRIDE + WF_FLASH_RESERVE);
-            s_seg_prep_done = true;
-            (void)s_wf_epoch; /* epoch change here is fine: row already consumed */
-        }
+    aswf7_row r = {
+        .t = meta->ts ? (int64_t)meta->ts * INT64_C(10000000) : INT64_MIN,
+        .d_us = (uint64_t)dur * UINT64_C(1000000),
+        .session = s_v6.rec_session, .seq = g, .code = code,
+        .payload = payload, .payload_len = plen
+    };
+    ph[3] = esp_timer_get_time();
+    int64_t started = ph[3];
+    int rc = wf_v7_append_sync(&s_v7, &r, s_row_pack, WF_V7_WORK_BYTES);
+    uint64_t elapsed = (uint64_t)(esp_timer_get_time() - started);
+    LOCK();
+    s_write_samples++;
+    s_write_us_total += elapsed;
+    s_status.write_last_us = elapsed;
+    const uint64_t phase[5] = { ph[1] - ph[0], ph[2] - ph[1], ph[3] - ph[2], wf_v7_append_us, wf_v7_sync_us };
+    for (int i = 0; i < 5; i++) {
+        s_status.phase_us[i] = phase[i];
+        if (phase[i] > s_status.phase_max_us[i]) s_status.phase_max_us[i] = phase[i];
     }
+    s_status.write_mean_us = s_write_us_total / s_write_samples;
+    if (elapsed > s_status.write_max_us) s_status.write_max_us = elapsed;
+    if (rc) s_status.write_errors++;
+    UNLOCK();
+    if (rc) {
+        s_seg_row_err |= rc == ASWF7_E_SYNC ? WF_FIN_ROW_FSYNC : WF_FIN_ROW_WRITE;
+        s_last_fin_err = s_seg_row_err | WF_FIN_NOT_FINALIZED;   /* F18: the real reason in /status */
+        aswf7_abort(&s_v7); s_seg_fp = NULL;
+        seg_reg_close_dropped(s_seg_cur, s_seg_rows);
+        wf6_note_lost(&s_v6, 1, ASWF6_F_GAP_WRITE_FAIL);
+        v6_seg_finalized(s_last_fin_err);
+        s_seg_cur = UINT32_MAX; s_seg_rows = 0;
+        s_seg_prep_done = false; s_seg_row_err = 0;
+        FSUNLOCK();
+        return true;
+    }
+    /* No accounting before the durable per-row synchronization succeeds. */
+    v6_row_account(meta, g);
+    s_seg_rows++;
+    LOCK();
+    s_status.flash_rows++;
+    wf_seg_info_row(&s_seg_info, r.t, r.d_us, r.session, r.seq);   // 1.2.45: после успешной записи строки
+    wf_seg_info_t pub = s_seg_info;   // F1: пока у строк сегмента нет длительности, шаг открытого сегмента — интервал
+    pub.step = wf_seg_info_open_step(&s_seg_info, s_seg_interval);
+    reg_set_info(s_seg_cur, &pub);
+    reg_update_open(s_seg_cur, s_seg_rows, (uint32_t)s_v7.end, g + 1);
+    UNLOCK();
     FSUNLOCK();
     return true;
 }
@@ -1742,41 +1652,7 @@ static void wf_fs_task(void *arg)
                 ESP_LOGW(TAG, "seg_delete: seg_%05" PRIu32 " not deleted (open/pinned/absent)", dr.idx);
             if (uxQueueMessagesWaiting(s_del_q)) xSemaphoreGive(s_fs_sig);
         }
-        // #FW-14: финализация по возрасту — 64 строки ИЛИ 10 мин (WATERFALL.md),
-        // чтобы при больших интервалах файл не висел открытым часами и приёмник
-        // мог его забрать. Без патча шапки это только fsync+fclose (дёшево).
-        FSLOCK();
-        // #FW-8-FIX (2026-08-15, P-006): симметричный триггер make_room ПО ВРЕМЕНИ —
-        // половина возраста сегмента, а не только половина строк. Строковый триггер
-        // в seg_write_row (s_seg_rows >= WF_SEG_PREP_ROW) недостижим, когда interval_sec
-        // настолько велик, что возрастная финализация ниже срабатывает раньше 32-й
-        // строки (interval_sec > WF_SEG_MAX_AGE_SEC/(WF_SEG_PREP_ROW-1) ≈ 19 c) — тогда
-        // освобождение места откладывалось на «страховку» в самом write-пути и совпадало
-        // по фазе с HTTP (issue wf-recorder#1, серии 503). Этот путь не зависит от числа
-        // строк вовсе — считает только время, поэтому закрывает случай целиком.
-        if (s_seg_fp && !s_seg_prep_done &&
-            (esp_timer_get_time() - s_seg_opened_uptime_us)
-                >= (int64_t)WF_SEG_MAX_AGE_SEC * 1000000 / 2) {
-            /* Запрашиваем РОВНО столько же, сколько запросила бы синхронная
-             * «страховка» в пути записи строки (см. выше, тот же
-             * WF_ROW_STRIDE + WF_FLASH_RESERVE). Смысл #FW-8 — сдвинуть стирание
-             * по ФАЗЕ прочь от записи строки и обслуживания HTTP, а НЕ освободить
-             * больше места: любой лишний резерв превращается в снос ещё не
-             * выгруженных сегментов, то есть в потерю данных потребителя
-             * (wf-recorder#1). Поэтому объём вытеснения остаётся ровно таким же,
-             * каким был бы без этого триггера, — меняется только момент.
-             * Резервировать «на весь следующий сегмент» здесь нельзя: следующий
-             * сегмент получит собственный вызов по своему таймеру. */
-            make_room((uint32_t)WF_ROW_STRIDE + WF_FLASH_RESERVE);
-            s_seg_prep_done = true;
-        }
-        if (s_seg_fp &&
-            (esp_timer_get_time() - s_seg_opened_uptime_us)
-                >= (int64_t)WF_SEG_MAX_AGE_SEC * 1000000) {
-            seg_finalize();
-            wait_after_seg_close();
-        }
-        FSUNLOCK();
+
     }
 }
 void spectrogram_get_status(wf_status_t *out)
@@ -1887,7 +1763,7 @@ void spectrogram_restore(void)
              (uint32_t)st.interval_sec);
 }
 // #P-024: чинится только RAM-якорь s_status.started_at (сессия / N42 кольца).
-// s_seg_opened_uptime_us монотонный — скачок time(NULL) его не трогает.
+// Existing segment bytes are never patched after clock synchronization.
 void spectrogram_time_synced(void)
 {
     bool corrected = false;
@@ -1940,7 +1816,7 @@ int spectrogram_start(void)
     }
     if (s_seg_fp) {   // финализация не удалась 6 раз: закрыть без неё, иначе строки новой сессии попадут в файл прошлой
         ESP_LOGE(TAG, "start: previous segment abandoned (not finalized)");
-        fclose(s_seg_fp); s_seg_fp = NULL;
+        aswf7_abort(&s_v7); s_seg_fp = NULL;
         seg_reg_close_dropped(s_seg_cur, s_seg_rows);
         v6_seg_finalized(WF_FIN_NOT_FINALIZED);
         s_seg_cur = 0xFFFFFFFFu; s_seg_rows = 0;
@@ -2149,6 +2025,10 @@ void spectrogram_prepare_reboot(void)
  * строки кольца. static — не стек (httpd), вызов только под FSLOCK. */
 static void seg_rebuild_counters_from_disk(void)
 {
+    if (!s_seg_reg) {   /* audit F3: no registry - nothing to rebuild into */
+        ESP_LOGE(TAG, "segment registry missing: counters not rebuilt");
+        return;
+    }
     static wf_seg_range_snap_t rb_prev[WF_REG_CAP];
     int n_prev = 0;
     DIR *d = opendir(WF_SEG_DIR);
@@ -2183,28 +2063,23 @@ static void seg_rebuild_counters_from_disk(void)
         if (stat(p, &sb) != 0) continue;
         FILE *f = fopen(p, "rb");
         if (!f) continue;
-        uint32_t stride = seg_detect_stride(f);
-        long poff = seg_payload_offset(f);
-        long payload = (long)sb.st_size - poff;
-        uint32_t rows = payload > 0 ? (uint32_t)(payload / stride) : 0;
-        uint32_t rseq = 0;
-        int64_t rstart = 0;
-        if (rows == 0) {
-            /* same as seg_reconcile: zero-row stubs are not live segments.
-             * rebuild does not unlink. */
-            fclose(f);
-            continue;
-        }
-        seg_read_ids_open(f, &rseq, &rstart);
+        seg_scan_t scan = seg_scan(f, idx, (uint32_t)sb.st_size);
+        uint32_t rows = scan.rows, rseq = scan.seq;
+        int64_t rstart = scan.started;
         fclose(f);
         LOCK();
         int ri = reg_find(idx);
         if (ri < 0) ri = reg_free_slot();
-        if (ri >= 0)   // У6: разметка записи (Н3: диапазон из снимка) — чистая, host-тест
+        if (ri >= 0) {
             wf_seg_rebuild_entry(&s_seg_reg[ri], idx, rseq, rstart, rows, (uint32_t)sb.st_size,
-                                 (uint32_t)WF_SEG_HEADER + (uint32_t)WF_BASELINE_BYTES, rb_prev, n_prev);
-        else
-            ESP_LOGW(TAG, "seg registry full (%d), seg_%05" PRIu32 " not tracked", WF_REG_CAP, idx);
+                                 0, rb_prev, n_prev);
+            s_seg_reg[ri].format = scan.format;
+            s_seg_reg[ri].clean = scan.clean;
+            s_seg_reg[ri].fin_err = scan.clean == WF6_CLEAN_FALSE ? WF_FIN_NOT_FINALIZED : 0;
+            reg_set_info(idx, &scan.info);   // 1.2.45 (F2): сведения о записи — из файла, не от прежнего сегмента слота
+            reg_set_rid(idx, scan.rid_ok, scan.rid);   // 1.2.45: record_id — из шапки файла, не от прежнего сегмента слота
+        } else
+            ESP_LOGW(TAG, "segment registry full");
         UNLOCK();
         completed++;
         flash_rows += rows;
@@ -2233,7 +2108,7 @@ int spectrogram_clear(void)
     UNLOCK();
     spectrogram_clear_begin_pending();
 
-    if (s_seg_fp) { fclose(s_seg_fp); s_seg_fp = NULL; }
+    if (s_seg_fp) { aswf7_abort(&s_v7); s_seg_fp = NULL; }
     s_seg_cur    = 0xFFFFFFFFu;
     s_seg_zombie = 0xFFFFFFFFu;
     s_seg_rows = 0;
@@ -2469,8 +2344,43 @@ const char *spectrogram_seg_dir(void)
 //  done  → удалить с Flash после подтверждённого 2xx; release → снять пин (retry).
 // ----------------------------------------------------------------------------
 
-bool spectrogram_offload_claim(uint32_t *idx_out, char *name_out, size_t name_cap,
-                               char *path_out, size_t path_cap, long *size_out)
+// P2-1 (release-gate 1.2.42): an empty (0 B) oldest segment no longer stops push offload -- it is deleted.
+
+static uint32_t claim_oldest(void *c) { (void)c; return seg_oldest_completed(true); /* skip zombie -- no re-upload */ }
+
+static bool claim_size(void *c, uint32_t idx, long *size)
+{
+    (void)c;
+    char p[80];
+    seg_path(p, sizeof(p), idx);
+    struct stat sb;
+    if (stat(p, &sb) != 0) return false;
+    *size = (long)sb.st_size;
+    return true;
+}
+
+static bool claim_drop_empty(void *c, uint32_t idx)
+{
+    (void)c;
+    if (!pin_unlink_begin(idx)) return false;   /* HTTP layer reads it */
+    char p[80];
+    seg_path(p, sizeof(p), idx);
+    FSUNLOCK();                                 /* quiet wait + unlink can take seconds */
+    bool removed = quiet_unlink_path(p);
+    FSLOCK();
+    pin_unlink_end(idx);
+    if (!removed) return false;
+    LOCK();
+    if (s_status.seg_count) s_status.seg_count--;
+    s_status.flash_full = false;
+    reg_remove(idx);
+    UNLOCK();
+    if (s_seg_zombie == idx) s_seg_zombie = 0xFFFFFFFFu;
+    ESP_LOGW(TAG, "offload_claim: empty seg_%05" PRIu32 " deleted", idx);
+    return true;
+}
+
+bool spectrogram_offload_claim(uint32_t *idx_out, char *name_out, size_t name_cap, char *path_out, size_t path_cap, long *size_out)
 {
     bool got = false;
     FSLOCK();
@@ -2495,25 +2405,24 @@ bool spectrogram_offload_claim(uint32_t *idx_out, char *name_out, size_t name_ca
         }
     }
     if (s_seg_pinned == 0xFFFFFFFFu) {                 // не заняты другой выгрузкой
-        uint32_t oldest = seg_oldest_completed(true);  /* skip zombie — no re-upload */
-        if (oldest != 0xFFFFFFFFu) {
+        static const wf_claim_ops_t ops = { claim_oldest, claim_size, claim_drop_empty };
+        long sz = 0;
+        /* ASWF 7 rows are compressed: a valid segment may be shorter than the v6 header. */
+        uint32_t oldest = wf_offload_claim_pick(&ops, NULL, &sz);
+        if (oldest != WF_CLAIM_NONE) {
             char p[80];
             seg_path(p, sizeof(p), oldest);
-            struct stat sb;
-            if (stat(p, &sb) == 0 && (long)sb.st_size > WF_SEG_HEADER) {
-                s_seg_pinned = oldest;
-                if (idx_out)  *idx_out  = oldest;
-                if (name_out) snprintf(name_out, name_cap, "seg_%05" PRIu32 ".aswf", oldest);
-                if (path_out) snprintf(path_out, path_cap, "%s", p);
-                if (size_out) *size_out = (long)sb.st_size;
-                got = true;
-            }
+            s_seg_pinned = oldest;
+            if (idx_out)  *idx_out  = oldest;
+            if (name_out) snprintf(name_out, name_cap, "seg_%05" PRIu32 ".aswf", oldest);
+            if (path_out) snprintf(path_out, path_cap, "%s", p);
+            if (size_out) *size_out = sz;
+            got = true;
         }
     }
     FSUNLOCK();
     return got;
 }
-
 void spectrogram_offload_done(uint32_t idx)
 {
     FSLOCK();
@@ -2547,6 +2456,12 @@ void spectrogram_offload_done(uint32_t idx)
     FSUNLOCK();
 }
 
+// F07: выгрузка ещё держит пин? Clear снимает его после 5 с ожидания и удаляет файл — дальше читать его нельзя.
+// Без s_fs_lock намеренно: читается из цикла отправки (см. spectrogram_clear_is_pending).
+bool spectrogram_offload_pin_held(uint32_t idx)
+{
+    return *(volatile uint32_t *)&s_seg_pinned == idx;
+}
 void spectrogram_offload_release(uint32_t idx)
 {
     FSLOCK();
